@@ -2,7 +2,7 @@
 # adata - Làm việc với Android/data/<package> trong Termux, KHÔNG dùng Shizuku/rish/root/máy tính.
 # Backend: (1) truy cập trực tiếp nếu đọc thử thật được, (2) ADB không dây trên chính điện thoại,
 # (3) báo lỗi rõ ràng + hướng dẫn dùng app Files thủ công. Không giả lập quyền shell.
-APP_VERSION="1.1.0"
+APP_VERSION="1.2.0"
 APP_NAME="adata"
 
 # --- Đường dẫn / cấu hình (env override chỉ để test; mặc định đúng Android/Termux) ---
@@ -37,6 +37,53 @@ err()  { printf 'Lỗi: %s\n' "$*" >&2; }
 die()  { err "$*"; return 1; }
 
 is_tty() { [ -t 0 ]; }
+
+# --- Hiển thị menu: xóa nội dung cũ, chỉ hiện lựa chọn hiện tại ---
+clear_screen() {
+  [ -n "${ADATA_NO_CLEAR:-}" ] && return 0
+  if [ -z "${ADATA_FORCE_CLEAR:-}" ]; then
+    is_tty || return 0
+    [ "$(config_get clear_screen)" = "0" ] && return 0
+  fi
+  printf '\033[H\033[2J\033[3J'
+}
+
+screen_header() { # screen_header "Tiêu đề màn hình hiện tại"
+  clear_screen
+  say "=== adata $APP_VERSION | $1 ==="
+  if [ -n "$CURRENT_PACKAGE" ]; then say "Package: $CURRENT_PACKAGE"; fi
+  say ""
+}
+
+pause_after_action() {
+  is_tty || return 0
+  [ -n "${ADATA_NO_CLEAR:-}" ] && return 0
+  [ "$(config_get clear_screen)" = "0" ] && return 0
+  printf '\nNhấn Enter để quay lại menu chính...'
+  IFS= read -r _pause_dummy || true
+}
+
+menu_title() { # menu_title <số mục>
+  case "$1" in
+    1) printf 'Chọn / đổi package' ;;
+    2) printf 'Kiểm tra trạng thái và chẩn đoán quyền truy cập' ;;
+    3) printf 'Thiết lập ADB không dây (ghép nối + kết nối)' ;;
+    4) printf 'Kết nối lại ADB không dây' ;;
+    5) printf 'Liệt kê thư mục và file' ;;
+    6) printf 'Tìm file theo tên hoặc đuôi file' ;;
+    7) printf 'Copy file/thư mục ra thư mục con của Download' ;;
+    8) printf 'Đẩy file/thư mục từ thư mục con của Download vào Android/data' ;;
+    9) printf 'Sao lưu toàn bộ thư mục package' ;;
+    10) printf 'Khôi phục từ bản sao lưu' ;;
+    11) printf 'Theo dõi thư mục, tự copy file mới ra Download' ;;
+    12) printf 'Đổi tên / di chuyển / xóa' ;;
+    13) printf 'Cài đặt' ;;
+    14) printf 'Lịch sử thao tác và log chẩn đoán' ;;
+    15) printf 'Hướng dẫn sử dụng và xử lý lỗi thường gặp' ;;
+    16) printf 'Kiểm tra / cập nhật bản mới' ;;
+    *) printf 'Lựa chọn %s' "$1" ;;
+  esac
+}
 
 confirm() { # confirm "Câu hỏi" -> 0 nếu đồng ý
   local q="$1" ans=""
@@ -319,8 +366,7 @@ choose_download_subfolder() {
     total=${#dirs[@]}
     pages=$(( (total + 19) / 20 )); [ "$pages" -lt 1 ] && pages=1
     [ "$page" -gt "$pages" ] && page=$pages
-    say ""
-    say "--- Chọn thư mục con của Download ($purpose) ---"
+    screen_header "Chọn thư mục con của Download ($purpose)"
     say "Hiện tại: $(download_display "$cur")"
     [ "$DOWNLOAD_ROOT" != "$HOME/storage/downloads" ] && say "Đường dẫn thật: $base"
     if [ "$total" -eq 0 ]; then
@@ -1958,8 +2004,7 @@ menu_browse() {
   ensure_backend "$CURRENT_PACKAGE" || return 1
   local rel="" input="" page=1
   while true; do
-    say ""
-    say "--- Android/data/$CURRENT_PACKAGE/$rel (backend: $(backend_label)) ---"
+    screen_header "Android/data/$CURRENT_PACKAGE/$rel (backend: $(backend_label))"
     print_entries "$CURRENT_PACKAGE" "$rel"
     local total=${#ENTRIES[@]} pages=1
     pages=$(( (total + 19) / 20 )); [ "$pages" -lt 1 ] && pages=1
@@ -2183,8 +2228,7 @@ menu_modify() {
 
 menu_settings() {
   while true; do
-    say ""
-    say "--- Cài đặt ---"
+    screen_header "Cài đặt"
     say "Package hiện tại: ${CURRENT_PACKAGE:-chưa chọn}"
     say "Thư mục đích copy ra gần nhất: $(download_display "$(get_recent_folder pull)")"
     say "Thư mục nguồn đẩy vào gần nhất: $(download_display "$(get_recent_folder push)")"
@@ -2196,6 +2240,7 @@ menu_settings() {
     say "4. Đổi khoảng quét theo dõi"
     say "5. Xóa lịch sử thao tác"
     say "6. Bật/tắt tự kiểm tra cập nhật khi mở menu (hiện: $([ "$(config_get auto_update_check)" = "0" ] && printf tắt || printf bật))"
+    say "7. Bật/tắt xóa màn hình khi chọn mục menu (hiện: $([ "$(config_get clear_screen)" = "0" ] && printf tắt || printf bật))"
     say "0. Quay lại"
     local choice=""
     prompt_line "Chọn" choice "0"
@@ -2218,6 +2263,12 @@ menu_settings() {
           config_set auto_update_check 1 && say "Đã bật tự kiểm tra cập nhật khi mở menu (tối đa 1 lần/ngày)."
         else
           config_set auto_update_check 0 && say "Đã tắt tự kiểm tra cập nhật. Vẫn kiểm tra tay được ở menu mục 16."
+        fi ;;
+      7)
+        if [ "$(config_get clear_screen)" = "0" ]; then
+          config_set clear_screen 1 && say "Đã bật xóa màn hình: chọn mục nào chỉ hiện nội dung mục đó."
+        else
+          config_set clear_screen 0 && say "Đã tắt xóa màn hình: nội dung cũ giữ nguyên khi cuộn."
         fi ;;
       0) return 0 ;;
       *) warn "Lựa chọn không hợp lệ." ;;
@@ -2263,7 +2314,7 @@ menu_main() {
     elif adb_connected; then
       backend_disp="ADB không dây"
     fi
-    say ""
+    clear_screen
     say "=== adata $APP_VERSION - Làm việc với Android/data/<package> (không Shizuku) ==="
     say "Package hiện tại: ${CURRENT_PACKAGE:-chưa chọn}"
     say "Backend đang dùng: $backend_disp"
@@ -2289,6 +2340,12 @@ menu_main() {
     local choice=""
     printf 'Chọn mục: '
     if ! IFS= read -r choice; then say ""; return 0; fi
+    case "$choice" in
+      1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16)
+        screen_header "Mục $choice: $(menu_title "$choice")" ;;
+      0|'') ;;
+      *) screen_header "Lựa chọn không hợp lệ" ;;
+    esac
     case "$choice" in
       1) menu_choose_package ;;
       2)
@@ -2335,7 +2392,11 @@ menu_main() {
       16) menu_update ;;
       0) say "Đã thoát adata."; return 0 ;;
       '') ;;
-      *) warn "Mục không hợp lệ: $choice" ;;
+      *) warn "Mục không hợp lệ: $choice. Chọn số từ 0 đến 16." ;;
+    esac
+    case "$choice" in
+      0|'') ;;
+      *) pause_after_action ;;
     esac
     ASSUME_YES=0; CONFLICT_MODE=""; FLAT=0
   done
