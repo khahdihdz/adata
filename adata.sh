@@ -2,7 +2,7 @@
 # adata - Làm việc với Android/data/<package> trong Termux, KHÔNG dùng Shizuku/rish/root/máy tính.
 # Backend: (1) truy cập trực tiếp nếu đọc thử thật được, (2) ADB không dây trên chính điện thoại,
 # (3) báo lỗi rõ ràng + hướng dẫn dùng app Files thủ công. Không giả lập quyền shell.
-APP_VERSION="1.4.0"
+APP_VERSION="1.4.1"
 APP_NAME="adata"
 
 # --- Đường dẫn / cấu hình (env override chỉ để test; mặc định đúng Android/Termux) ---
@@ -50,6 +50,7 @@ clear_screen() {
 
 screen_header() { # screen_header "Tiêu đề màn hình hiện tại"
   clear_screen
+  print_logo
   say "=== adata $APP_VERSION | $1 ==="
   if [ -n "$CURRENT_PACKAGE" ]; then say "Package: $CURRENT_PACKAGE"; fi
   say ""
@@ -364,6 +365,7 @@ cmd_config() { # [show] | set <purpose> <thư-mục-con> | reset [purpose]
 # Đổi một thư mục tùy chỉnh trong menu: chọn bằng bộ chọn hoặc nhập tay.
 menu_set_custom_folder() { # purpose
   local purpose="$1" mode="" rel_in="" rel=""
+  screen_header "Thiết lập thư mục: $(folder_label "$purpose")"
   say "Thư mục $(folder_label "$purpose") hiện tại: $(download_display "$(custom_folder_for "$purpose" "$CURRENT_PACKAGE")")"
   say "1. Chọn bằng bộ chọn thư mục con của Download"
   say "2. Nhập đường dẫn tùy chỉnh trực tiếp (nhiều cấp, hỗ trợ {package}, . = gốc Download)"

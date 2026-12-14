@@ -75,6 +75,8 @@ adata config reset
 
 ## Hiển thị menu
 
+Logo ADATA hiển thị ở đầu **tất cả các menu lựa chọn**: menu chính, màn hình từng mục, bộ chọn thư mục con của `Download`, duyệt thư mục package, Cài đặt và màn hình thiết lập thư mục tùy chỉnh.
+
 Menu hiển thị theo từng màn hình rõ ràng: khi bạn chọn một mục, nội dung menu trước đó được **xóa khỏi màn hình**, chỉ còn tiêu đề `=== adata <phiên-bản> | Mục <số>: <tên mục> ===` và nội dung thực thi của lựa chọn hiện tại. Thực thi xong, script dừng ở dòng “Nhấn Enter để quay lại menu chính...” để bạn đọc kết quả; nhấn Enter thì màn hình lại được xóa và chỉ hiện menu chính. Các màn hình con (chọn thư mục con của Download, liệt kê thư mục package, Cài đặt) cũng xóa nội dung cũ mỗi lần vẽ lại.
 
 Muốn giữ nội dung cũ để cuộn xem lại thì tắt ở menu **13 → 12**, hoặc đặt biến môi trường `ADATA_NO_CLEAR=1`. Khi chạy không tương tác (pipe/CLI) script không in mã xóa màn hình.
