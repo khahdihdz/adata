@@ -1,0 +1,201 @@
+# adata — Làm việc với `Android/data/<package>` trong Termux, không dùng Shizuku
+
+`adata` là menu script Termux tiếng Việt để liệt kê, tìm, copy ra, đẩy vào, sao lưu, khôi phục, theo dõi và quản lý file trong thư mục:
+
+```text
+/sdcard/Android/data/<package>/
+```
+
+**Không dùng Shizuku, không `rish`, không root, không cần máy tính.**
+
+## Giới hạn thật của Android (đọc trước)
+
+Từ Android 11 trở lên, Termux là app thường nên thường **không đọc/ghi trực tiếp được** `Android/data/<package>` của app khác do scoped storage. Không có cách nào trong Termux tự biến mình thành quyền shell nếu không có Shizuku/root/ADB — script đặt tên `rish` cũng chỉ chạy bằng quyền của Termux.
+
+Vì vậy `adata` dùng thứ tự backend sau:
+
+1. **Trực tiếp** — chỉ khi đọc thử thật sự được (máy/Android cũ hoặc thư mục được phép).
+2. **ADB không dây trên chính điện thoại** — Termux cài `android-tools`, bạn bật Gỡ lỗi không dây và ghép nối bằng mã 6 số một lần, sau đó script dùng `adb connect` / `adb shell` / `adb pull` / `adb push`. Đây là cách chính.
+3. Nếu cả hai đều không được, script **báo rõ lý do** và hướng dẫn mở app **Files** của hệ thống để copy thủ công. Không báo thành công giả.
+
+Một số dữ liệu vẫn có thể bị Android/app chặn cả với shell ADB; khi đó `adata` báo đúng lỗi và dừng an toàn.
+
+Mã ghép nối ADB **không bao giờ được lưu**. Script chỉ lưu địa chỉ kết nối `IP:cổng` trong `~/.config/adata/adb_address` với quyền `chmod 600`.
+
+## Cài đặt
+
+Yêu cầu: Termux (bản F-Droid), Android 11+ cho Gỡ lỗi không dây.
+
+```bash
+termux-setup-storage
+pkg install android-tools
+```
+
+Cài một dòng từ GitHub (repo [khahdihdz/adata](https://github.com/khahdihdz/adata)):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/khahdihdz/adata/main/install.sh | bash
+hash -r
+adata --version
+```
+
+Chạy lại đúng lệnh trên để cập nhật lên bản mới nhất (`install.sh` xóa bản cũ trước và tải `adata.sh` với cache-busting để không dính bản stale).
+
+Hoặc giải nén file zip vào một thư mục, ví dụ `Download/adata-termux`, rồi:
+
+```bash
+cd ~/storage/downloads/adata-termux
+bash install.sh
+hash -r
+adata --version
+```
+
+`install.sh` cài lệnh vào `~/.local/bin/adata` (xóa bản cũ trước để không dính bản stale, đọc lại `APP_VERSION` để xác nhận). Nếu `PATH` chưa chứa `~/.local/bin`, thêm dòng sau vào `~/.bashrc` rồi mở cửa sổ Termux mới:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+
+## Thiết lập ADB không dây lần đầu
+
+1. Bật Wi-Fi trên điện thoại.
+2. **Cài đặt > Tùy chọn nhà phát triển > Gỡ lỗi không dây** (Wireless debugging): bật lên.
+3. Vào **Gỡ lỗi không dây > Ghép nối thiết bị bằng mã ghép nối**. Màn hình hiện địa chỉ `IP:cổng` ghép nối và mã 6 số.
+   - Mẹo: mở Termux dạng cửa sổ nổi/chia đôi màn hình để mã không đổi khi chuyển app.
+4. Trong Termux chạy `adata`, vào **mục 3**, nhập địa chỉ ghép nối và mã 6 số.
+5. Script tự tìm địa chỉ kết nối qua `adb mdns services`; nếu không tìm thấy, nhập `IP:cổng` ở màn hình chính Gỡ lỗi không dây (cổng này **khác** cổng ghép nối).
+
+Lần sau chỉ cần **mục 4 (Kết nối lại)**. Cổng kết nối thường đổi sau khi khởi động lại hoặc tắt/bật Gỡ lỗi không dây; script tự thử tìm lại qua mDNS, nếu vẫn không được thì ghép nối lại ở mục 3.
+
+## Thư mục con của Download
+
+Mọi thao tác phía `Download` đều làm việc với **bất kỳ thư mục con nhiều cấp nào**, không chỉ gốc `Download`:
+
+- Copy ra: chọn thư mục đích như `Download/apkmod/`, `Download/Game/Save/2026/`.
+- Đẩy vào: chọn thư mục nguồn rồi quét/chọn file trong đó, có tùy chọn quét đệ quy.
+- Sao lưu/khôi phục, theo dõi file mới, sao lưu trước khi xóa/ghi đè, xuất log: đều chọn được thư mục con.
+
+Bộ chọn thư mục con dùng chung cho phép: liệt kê theo số (phân trang 20 mục), đi sâu nhiều cấp, quay lại thư mục cha (không lên trên `Download`), tạo thư mục con mới (kể cả đường dẫn nhiều cấp như `Game/Save/2026`), nhập đường dẫn tương đối (Enter = gốc `Download`), chọn lại thư mục đã dùng gần đây. Script nhớ thư mục gần nhất **riêng cho từng thao tác** copy ra / đẩy vào / sao lưu.
+
+Đường dẫn tương đối chứa `..` thoát khỏi `Download` bị từ chối. Thư mục con là symlink trỏ ra ngoài `Download` sẽ có cảnh báo và cần xác nhận. Tên thư mục/file có khoảng trắng và tiếng Việt có dấu được hỗ trợ.
+
+## Menu
+
+```text
+1. Chọn / đổi package
+2. Kiểm tra trạng thái và chẩn đoán quyền truy cập
+3. Thiết lập ADB không dây (ghép nối + kết nối)
+4. Kết nối lại ADB không dây
+5. Liệt kê thư mục và file (chọn theo số, phân trang)
+6. Tìm file theo tên hoặc đuôi file
+7. Copy file/thư mục ra thư mục con của Download
+8. Đẩy file/thư mục từ thư mục con của Download vào Android/data/<package>
+9. Sao lưu toàn bộ thư mục package
+10. Khôi phục từ bản sao lưu
+11. Theo dõi thư mục, tự copy file mới ra thư mục con của Download
+12. Đổi tên / di chuyển / xóa (có xác nhận, có sao lưu trước)
+13. Cài đặt (thư mục con của Download cho từng thao tác, package yêu thích, lịch sử)
+14. Xem lịch sử thao tác và log chẩn đoán
+15. Hướng dẫn sử dụng và xử lý lỗi thường gặp
+0. Thoát
+```
+
+## CLI
+
+```bash
+adata                      # mở menu
+adata status [package]
+adata adb-setup
+adata adb-connect
+adata list [package] [thư-mục-con]
+adata find <package> <từ-khóa> [thư-mục-con]
+adata pull <package> <đường-dẫn-trong-package> [--to <thư-mục-con-của-Download>]
+adata push <package> <file-trong-Download> [thư-mục-con-đích] [--from <thư-mục-con-của-Download>]
+adata backup <package> [--to <thư-mục-con-của-Download>] [--compress]
+adata restore <package> [--from <thư-mục-con-của-Download>] [--backup <tên-backup>]
+adata watch <package> [thư-mục-con] [--to <thư-mục-con-của-Download>] [--interval <giây>] [--once]
+adata mv <package> <cũ> <mới>
+adata rm <package> <đường-dẫn>
+adata install
+adata --help
+adata --version
+```
+
+Ví dụ thư mục con:
+
+```bash
+# Copy vào Download/Game/Save/2026/save.dat
+adata pull com.example.app files/save.dat --to Game/Save/2026 --yes
+
+# Lấy file từ Download/Game/Save/save.dat đẩy vào Android/data/com.example.app/files/
+adata push com.example.app save.dat files --from Game/Save --yes
+
+# Sao lưu vào Download/MyBackups/2026/backup-<ngày-giờ>/
+adata backup com.example.app --to MyBackups/2026 --yes
+
+# Khôi phục bản backup mới nhất trong Download/MyBackups/2026/
+adata restore com.example.app --from MyBackups/2026 --yes
+```
+
+Cờ chung: `--yes` (đồng ý tạo thư mục đích/xác nhận khi chạy không tương tác), `--overwrite` / `--rename` / `--skip` (xử lý file đích đã tồn tại khi pull), `--flat` (copy trải phẳng thay vì giữ cấu trúc thư mục con), `--no-sha256` (chỉ đối chiếu dung lượng), `--no-backup` (không sao lưu trước ghi đè/xóa — nguy hiểm, có cảnh báo).
+
+## An toàn dữ liệu
+
+- Validate package và mọi đường dẫn; chặn `..` thoát khỏi `Android/data/<package>` và thoát khỏi `Download`; không xóa/đổi tên chính thư mục gốc của package.
+- Copy ra qua file tạm `.part`, đối chiếu dung lượng và SHA-256 (khi khả thi) rồi mới đổi tên thành file thật. File đang được app ghi dở (dung lượng còn thay đổi) sẽ bị dừng và cảnh báo.
+- File đích đã tồn tại không bao giờ bị ghi đè im lặng: hỏi ghi đè / đổi tên tự động / bỏ qua.
+- Đẩy vào ghi đè thì sao lưu file cũ ra `Download/AndroidData/<package>/pre-overwrite-<ngày-giờ>/` trước; xóa thì sao lưu ra `Download/AndroidData/<package>/deleted-<ngày-giờ>/` và phải gõ `XOA` hoặc tên file để xác nhận.
+- Khôi phục sao lưu trạng thái hiện tại thành `pre-restore-<ngày-giờ>/` trước, không xóa file thừa trong package.
+- Hãy đóng app đích trước khi đẩy/khôi phục dữ liệu của nó, nếu không app có thể ghi đè ngược lại.
+
+## Dữ liệu của adata
+
+```text
+~/.config/adata/config            cấu hình (package hiện tại, khoảng quét)
+~/.config/adata/packages          package đã dùng gần đây
+~/.config/adata/recent_pull       thư mục con đích copy ra gần đây
+~/.config/adata/recent_push       thư mục con nguồn đẩy vào gần đây
+~/.config/adata/recent_backup     thư mục con sao lưu gần đây
+~/.config/adata/adb_address       IP:cổng kết nối ADB (chmod 600, không có mã ghép nối)
+~/.local/share/adata/history.tsv  lịch sử thao tác
+~/.cache/adata/                   log và trạng thái theo dõi
+```
+
+## Lỗi thường gặp
+
+- **Ghép nối thất bại:** mã hết hạn/đổi nhanh, hoặc nhập cổng kết nối thay vì cổng ghép nối. Lấy mã mới ở màn hình “Ghép nối bằng mã” rồi thử lại; giữ Termux dạng cửa sổ nổi/chia đôi.
+- **Kết nối lại thất bại sau khởi động lại:** cổng kết nối đã đổi. Chạy mục 4 (tự tìm qua mDNS); nếu vẫn không được, ghép nối lại ở mục 3. Kiểm tra Wi-Fi còn bật và Gỡ lỗi không dây còn bật.
+- **Không thấy thư mục package:** app chưa cài, chưa chạy lần nào, hoặc sai tên package. Mở app đó một lần rồi kiểm tra lại ở mục 2.
+- **Android chặn đọc trực tiếp:** bình thường từ Android 11. Dùng ADB không dây (mục 3).
+- **Chưa cài adb:** chạy `pkg install android-tools`.
+- **Không ghi được Download:** chạy `termux-setup-storage` và cấp quyền bộ nhớ cho Termux.
+- **File copy ra thiếu/hỏng:** app đích đang ghi file. Đóng app rồi copy lại.
+- **Nén sao lưu không được:** cài `pkg install tar`; sao lưu dạng thư mục vẫn hoạt động bình thường.
+
+## Gỡ cài đặt
+
+```bash
+rm -f ~/.local/bin/adata
+hash -r
+# Xóa luôn cấu hình/lịch sử nếu muốn:
+rm -rf ~/.config/adata ~/.local/share/adata ~/.cache/adata
+```
+
+## Kiểm thử
+
+```bash
+bash tests/run_tests.sh
+```
+
+Bộ test tự tạo thư mục `Android/data` + `Download` giả lập và một `adb` stub (pair/connect/mdns/devices/get-state/shell/pull/push) trong thư mục tạm, kiểm tra cả backend trực tiếp lẫn ADB, thư mục con lồng sâu, tên tiếng Việt, file trùng, chặn `..`, chặn xóa gốc package, watch, menu và `install.sh`. Đây là test giả lập trên máy tính, **chưa thay thế test trên điện thoại thật**.
+
+Checklist test trên điện thoại thật, theo thứ tự:
+
+1. `adata --version` đúng phiên bản đã cài; `grep APP_VERSION ~/.local/bin/adata` khớp.
+2. Mục 2 chẩn đoán: Android, storage, adb, trạng thái kết nối, thư mục package.
+3. Mục 3 ghép nối ADB không dây bằng mã 6 số, kết nối thành công.
+4. Mục 5 liệt kê thư mục của một package thật.
+5. Copy thử một file nhỏ ra thư mục con, ví dụ `Download/Game/Save/`, đối chiếu dung lượng/SHA-256 trong thông báo.
+6. Đẩy thử một file nhỏ từ thư mục con đó vào package, kiểm tra lại bằng mục 5.
+7. Sao lưu vào một thư mục con tùy chọn và xem `backup-info.txt`.
