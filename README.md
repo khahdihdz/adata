@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" alt="adata - Android/data trong Termux, không Shizuku" width="640"></p>
+
 # adata — Làm việc với `Android/data/<package>` trong Termux, không dùng Shizuku
 
 `adata` là menu script Termux tiếng Việt để liệt kê, tìm, copy ra, đẩy vào, sao lưu, khôi phục, theo dõi và quản lý file trong thư mục:

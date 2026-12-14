@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="300" viewBox="0 0 800 300" role="img" aria-label="adata - Android/data trong Termux, không Shizuku">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#062a33"/>
+      <stop offset="1" stop-color="#0b5563"/>
+    </linearGradient>
+    <linearGradient id="folder" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd166"/>
+      <stop offset="1" stop-color="#f4a261"/>
+    </linearGradient>
+  </defs>
+  <rect width="800" height="300" rx="28" fill="url(#bg)"/>
+  <!-- Folder icon -->
+  <g transform="translate(70,72)">
+    <path d="M8 28 a14 14 0 0 1 14-14 h44 l18 20 h62 a14 14 0 0 1 14 14 v84 a14 14 0 0 1-14 14 H22 a14 14 0 0 1-14-14 Z" fill="url(#folder)"/>
+    <path d="M8 62 h152 v70 a14 14 0 0 1-14 14 H22 a14 14 0 0 1-14-14 Z" fill="#ffe3a3" opacity="0.55"/>
+    <circle cx="84" cy="104" r="17" fill="#062a33"/>
+    <path d="M76 104 l6 6 l12-13" stroke="#7bf1d3" stroke-width="6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="268" y="148" font-family="DejaVu Sans, Arial, sans-serif" font-size="92" font-weight="800" letter-spacing="4" fill="#ffffff">ADATA</text>
+  <text x="272" y="196" font-family="DejaVu Sans, Arial, sans-serif" font-size="30" fill="#b8f1e4">Android/data trong Termux</text>
+  <text x="272" y="238" font-family="DejaVu Sans, Arial, sans-serif" font-size="26" font-weight="700" fill="#ffd166">Không Shizuku · ADB không dây</text>
+</svg>

@@ -2,7 +2,7 @@
 # adata - Làm việc với Android/data/<package> trong Termux, KHÔNG dùng Shizuku/rish/root/máy tính.
 # Backend: (1) truy cập trực tiếp nếu đọc thử thật được, (2) ADB không dây trên chính điện thoại,
 # (3) báo lỗi rõ ràng + hướng dẫn dùng app Files thủ công. Không giả lập quyền shell.
-APP_VERSION="1.2.0"
+APP_VERSION="1.3.0"
 APP_NAME="adata"
 
 # --- Đường dẫn / cấu hình (env override chỉ để test; mặc định đúng Android/Termux) ---
@@ -83,6 +83,32 @@ menu_title() { # menu_title <số mục>
     16) printf 'Kiểm tra / cập nhật bản mới' ;;
     *) printf 'Lựa chọn %s' "$1" ;;
   esac
+}
+
+print_logo() {
+  local cols="${ADATA_COLUMNS:-${COLUMNS:-0}}"
+  case "$cols" in ''|*[!0-9]*) cols=0 ;; esac
+  if [ "$cols" -eq 0 ]; then cols="$(tput cols 2>/dev/null || printf 80)"; fi
+  case "$cols" in ''|*[!0-9]*) cols=80 ;; esac
+  local c_on="" c_off=""
+  if is_tty && [ -z "${NO_COLOR:-}" ]; then
+    c_on="$(printf '\033[1;36m')"; c_off="$(printf '\033[0m')"
+  fi
+  if [ "$cols" -ge 44 ]; then
+    printf '%s' "$c_on"
+    cat <<'LOGO'
+  █████  ██████   █████  ████████  █████
+ ██   ██ ██   ██ ██   ██    ██    ██   ██
+ ███████ ██   ██ ███████    ██    ███████
+ ██   ██ ██   ██ ██   ██    ██    ██   ██
+ ██   ██ ██████  ██   ██    ██    ██   ██
+LOGO
+    printf '%s' "$c_off"
+    say "  Android/data trong Termux - không Shizuku"
+  else
+    say "${c_on}=== ADATA ===${c_off}"
+    say "Android/data - không Shizuku"
+  fi
 }
 
 confirm() { # confirm "Câu hỏi" -> 0 nếu đồng ý
@@ -1850,6 +1876,7 @@ menu_update() {
 
 # --- Trợ giúp / cài đặt ---
 print_help() {
+  print_logo
   cat <<EOF
 adata $APP_VERSION - Làm việc với Android/data/<package> trong Termux
 KHÔNG dùng Shizuku, không rish, không root, không máy tính.
@@ -2315,6 +2342,7 @@ menu_main() {
       backend_disp="ADB không dây"
     fi
     clear_screen
+    print_logo
     say "=== adata $APP_VERSION - Làm việc với Android/data/<package> (không Shizuku) ==="
     say "Package hiện tại: ${CURRENT_PACKAGE:-chưa chọn}"
     say "Backend đang dùng: $backend_disp"
