@@ -2,7 +2,7 @@
 # adata - Làm việc với Android/data/<package> trong Termux, KHÔNG dùng Shizuku/rish/root/máy tính.
 # Backend: (1) truy cập trực tiếp nếu đọc thử thật được, (2) ADB không dây trên chính điện thoại,
 # (3) báo lỗi rõ ràng + hướng dẫn dùng app Files thủ công. Không giả lập quyền shell.
-APP_VERSION="1.4.1"
+APP_VERSION="1.4.2"
 APP_NAME="adata"
 
 # --- Đường dẫn / cấu hình (env override chỉ để test; mặc định đúng Android/Termux) ---
@@ -105,10 +105,10 @@ print_logo() {
  ██   ██ ██████  ██   ██    ██    ██   ██
 LOGO
     printf '%s' "$c_off"
-    say "  Android/data trong Termux - không Shizuku"
+    say "  Android/data trong Termux"
   else
     say "${c_on}=== ADATA ===${c_off}"
-    say "Android/data - không Shizuku"
+    say "Android/data trong Termux"
   fi
 }
 
@@ -744,7 +744,7 @@ cmd_adb_connect() {
 cmd_adb_setup() {
   ensure_adb_installed || return 1
   say ""
-  say "=== Thiết lập ADB không dây (không Shizuku, không root, không máy tính) ==="
+  say "=== Thiết lập ADB không dây ==="
   say "1. Bật Wi-Fi trên điện thoại."
   say "2. Cài đặt > Tùy chọn nhà phát triển > bật Gỡ lỗi không dây (Wireless debugging)."
   say "3. Vào Gỡ lỗi không dây > Ghép nối thiết bị bằng mã ghép nối."
@@ -2517,7 +2517,7 @@ menu_main() {
     fi
     clear_screen
     print_logo
-    say "=== adata $APP_VERSION - Làm việc với Android/data/<package> (không Shizuku) ==="
+    say "=== adata $APP_VERSION - Làm việc với Android/data/<package> ==="
     say "Package hiện tại: ${CURRENT_PACKAGE:-chưa chọn}"
     say "Backend đang dùng: $backend_disp"
     if [ -n "$CURRENT_PACKAGE" ]; then say "Thư mục đích: $(pkg_root "$CURRENT_PACKAGE")"; fi
