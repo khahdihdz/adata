@@ -2,7 +2,7 @@
 # adata - Làm việc với Android/data/<package> trong Termux, KHÔNG dùng Shizuku/rish/root/máy tính.
 # Backend: (1) truy cập trực tiếp nếu đọc thử thật được, (2) ADB không dây trên chính điện thoại,
 # (3) báo lỗi rõ ràng + hướng dẫn dùng app Files thủ công. Không giả lập quyền shell.
-APP_VERSION="1.3.0"
+APP_VERSION="1.4.0"
 APP_NAME="adata"
 
 # --- Đường dẫn / cấu hình (env override chỉ để test; mặc định đúng Android/Termux) ---
@@ -182,6 +182,20 @@ config_set() { # config_set key value
   [ "$(config_get "$key")" = "$val" ]
 }
 
+config_unset() { # config_unset key
+  local key="$1" tmp="" line=""
+  ensure_dirs || return 1
+  [ -f "$CONFIG_FILE" ] || return 0
+  tmp="$CACHE_DIR/config.tmp.$$"
+  : > "$tmp" || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in "$key="*) ;; *) printf '%s\n' "$line" >> "$tmp" ;; esac
+  done < "$CONFIG_FILE"
+  mv "$tmp" "$CONFIG_FILE" || return 1
+  chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+  [ -z "$(config_get "$key")" ]
+}
+
 load_config() {
   ensure_dirs || true
   CURRENT_PACKAGE="$(config_get current_package)"
@@ -228,6 +242,150 @@ get_recent_folder() { # purpose -> dòng đầu (có thể rỗng = gốc Downlo
   local f=""
   f="$(recent_file_for "$1")"
   if [ -f "$f" ]; then IFS= read -r line < "$f" || line=""; printf '%s' "${line:-}"; fi
+}
+
+# --- Thiết lập thư mục tùy chỉnh (thư mục con của Download cho từng thao tác) ---
+# purpose: pull | push | backup | restore | watch | trash | log
+# Giá trị lưu trong config folder_<purpose>, hỗ trợ {package} thay bằng package hiện tại.
+# "." nghĩa là gốc Download. Chưa thiết lập thì dùng thư mục gần nhất/mặc định.
+folder_label() {
+  case "$1" in
+    pull) printf 'Copy ra (đích)' ;;
+    push) printf 'Đẩy vào (nguồn)' ;;
+    backup) printf 'Sao lưu (đích)' ;;
+    restore) printf 'Khôi phục (nguồn bản sao lưu)' ;;
+    watch) printf 'Theo dõi (đích file mới)' ;;
+    trash) printf 'Sao lưu trước ghi đè/xóa' ;;
+    log) printf 'Xuất log chẩn đoán' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+folder_default_template() { # purpose -> mẫu mặc định (có thể chứa {package})
+  case "$1" in
+    push) printf '.' ;;
+    log) printf 'AndroidData/logs' ;;
+    *) printf 'AndroidData/{package}' ;;
+  esac
+}
+
+valid_folder_purpose() {
+  case "$1" in pull|push|backup|restore|watch|trash|log) return 0 ;; *) return 1 ;; esac
+}
+
+get_custom_folder_template() { # purpose -> mẫu đang thiết lập (rỗng nếu chưa)
+  config_get "folder_$1"
+}
+
+set_custom_folder() { # purpose rel-template (rỗng hoặc . = gốc Download)
+  local purpose="$1" rel="$2"
+  valid_folder_purpose "$purpose" || return 1
+  [ -z "$rel" ] && rel="."
+  config_set "folder_$purpose" "$rel" || return 1
+  local resolved="${rel//\{package\}/$CURRENT_PACKAGE}"
+  [ "$resolved" = "." ] && resolved=""
+  save_recent_folder "$purpose" "$resolved"
+}
+
+reset_custom_folder() { # purpose (rỗng = tất cả)
+  if [ -n "${1:-}" ]; then
+    valid_folder_purpose "$1" || return 1
+    config_unset "folder_$1"
+  else
+    local purpose=""
+    for purpose in pull push backup restore watch trash log; do
+      config_unset "folder_$purpose" || return 1
+    done
+  fi
+}
+
+# Thư mục sẽ dùng cho một thao tác: tùy chỉnh -> gần nhất -> mặc định.
+custom_folder_for() { # purpose [package]
+  local purpose="$1" pkg="${2:-$CURRENT_PACKAGE}" tpl=""
+  tpl="$(get_custom_folder_template "$purpose")"
+  if [ -z "$tpl" ]; then
+    case "$purpose" in
+      pull|push|backup) tpl="$(get_recent_folder "$purpose")" ;;
+      restore) tpl="$(get_recent_folder backup)" ;;
+      watch) tpl="$(get_recent_folder watch)"; [ -z "$tpl" ] && tpl="$(get_recent_folder pull)" ;;
+    esac
+  fi
+  [ -z "$tpl" ] && tpl="$(folder_default_template "$purpose")"
+  tpl="${tpl//\{package\}/$pkg}"
+  [ "$tpl" = "." ] && tpl=""
+  printf '%s' "$tpl"
+}
+
+show_custom_folders() {
+  local purpose="" tpl="" resolved=""
+  for purpose in pull push backup restore watch trash log; do
+    tpl="$(get_custom_folder_template "$purpose")"
+    resolved="$(custom_folder_for "$purpose" "$CURRENT_PACKAGE")"
+    if [ -n "$tpl" ]; then
+      say "  $(folder_label "$purpose"): $(download_display "$resolved") [tùy chỉnh: $tpl]"
+    else
+      say "  $(folder_label "$purpose"): $(download_display "$resolved") [mặc định/gần nhất]"
+    fi
+  done
+}
+
+cmd_config() { # [show] | set <purpose> <thư-mục-con> | reset [purpose]
+  local action="${1:-show}"
+  case "$action" in
+    show|'')
+      say "Thiết lập thư mục tùy chỉnh (thư mục con của Download):"
+      show_custom_folders
+      say "Đổi bằng: adata config set <pull|push|backup|restore|watch|trash|log> <thư-mục-con>"
+      say "Ví dụ: adata config set pull Game/Save/{package}"
+      say "Đặt lại mặc định: adata config reset [purpose]"
+      ;;
+    set)
+      local purpose="${2:-}" rel_in="${3:-}" rel=""
+      valid_folder_purpose "$purpose" || { err "Purpose không hợp lệ: '$purpose' (pull|push|backup|restore|watch|trash|log)."; return 1; }
+      [ -n "$rel_in" ] || { err "Cách dùng: adata config set $purpose <thư-mục-con-của-Download> (dùng . cho gốc Download, {package} cho tên package)."; return 1; }
+      rel="$(normalize_rel "$rel_in")" || { err "Thư mục tùy chỉnh không hợp lệ: '$rel_in' (đường dẫn tương đối so với Download, không dùng ..)."; return 1; }
+      set_custom_folder "$purpose" "$rel" || { err "Không lưu được thiết lập thư mục."; return 1; }
+      say "Đã lưu thư mục $(folder_label "$purpose"): $(download_display "$(custom_folder_for "$purpose" "$CURRENT_PACKAGE")")"
+      log_op config "" "folder_$purpose=$rel" ok
+      ;;
+    reset)
+      local purpose="${2:-}"
+      if [ -n "$purpose" ] && ! valid_folder_purpose "$purpose"; then
+        err "Purpose không hợp lệ: '$purpose' (pull|push|backup|restore|watch|trash|log)."; return 1
+      fi
+      reset_custom_folder "$purpose" || { err "Không đặt lại được thiết lập thư mục."; return 1; }
+      if [ -n "$purpose" ]; then say "Đã đặt lại thư mục $(folder_label "$purpose") về mặc định."
+      else say "Đã đặt lại tất cả thư mục tùy chỉnh về mặc định."; fi
+      ;;
+    *) err "Cách dùng: adata config [show|set <purpose> <thư-mục-con>|reset [purpose]]"; return 1 ;;
+  esac
+}
+
+# Đổi một thư mục tùy chỉnh trong menu: chọn bằng bộ chọn hoặc nhập tay.
+menu_set_custom_folder() { # purpose
+  local purpose="$1" mode="" rel_in="" rel=""
+  say "Thư mục $(folder_label "$purpose") hiện tại: $(download_display "$(custom_folder_for "$purpose" "$CURRENT_PACKAGE")")"
+  say "1. Chọn bằng bộ chọn thư mục con của Download"
+  say "2. Nhập đường dẫn tùy chỉnh trực tiếp (nhiều cấp, hỗ trợ {package}, . = gốc Download)"
+  say "0. Hủy"
+  prompt_line "Chọn cách thiết lập" mode "0"
+  case "$mode" in
+    1)
+      if choose_download_subfolder "$purpose" "$(custom_folder_for "$purpose" "$CURRENT_PACKAGE")"; then
+        set_custom_folder "$purpose" "$PICKED_REL" && \
+          say "Đã lưu thư mục $(folder_label "$purpose"): $(download_display "$PICKED_REL")"
+      else
+        say "Đã hủy, giữ nguyên thiết lập cũ."
+      fi ;;
+    2)
+      prompt_line "Đường dẫn tương đối so với Download (ví dụ Game/Save/{package})" rel_in ""
+      rel="$(normalize_rel "$rel_in")" || { warn "Đường dẫn không hợp lệ: '$rel_in' (không dùng .., không dùng đường dẫn tuyệt đối). Giữ nguyên thiết lập cũ."; return 1; }
+      set_custom_folder "$purpose" "$rel" && \
+        say "Đã lưu thư mục $(folder_label "$purpose"): $(download_display "$(custom_folder_for "$purpose" "$CURRENT_PACKAGE")") [mẫu: ${rel:-.}]"
+      ;;
+    0|'') say "Đã hủy, giữ nguyên thiết lập cũ." ;;
+    *) warn "Lựa chọn không hợp lệ." ;;
+  esac
 }
 
 # --- Validate ---
@@ -1029,8 +1187,7 @@ cmd_pull() {
   require_package "$pkg" || return 1
   rel="$(normalize_rel "$rel_in")" || { err "Đường dẫn trong package không hợp lệ: '$rel_in' (không dùng .., không dùng đường dẫn tuyệt đối)."; return 1; }
   local to_input="$OPT_TO"
-  [ -z "$to_input" ] && to_input="$(get_recent_folder pull)"
-  [ -z "$to_input" ] && to_input="AndroidData/$pkg"
+  [ -z "$to_input" ] && to_input="$(custom_folder_for pull "$pkg")"
   resolve_download_dir "$to_input" 1 || return 1
   ensure_backend "$pkg" || return 1
   if ! remote_exists "$pkg" "$rel"; then
@@ -1081,7 +1238,7 @@ push_one_file() { # pkg local_file dest_rel no_backup
     if [ "$no_backup" = "1" ]; then
       warn "Ghi đè không sao lưu theo lựa chọn của bạn: Android/data/$pkg/$dest_rel"
     else
-      local bak_rel="AndroidData/$pkg/pre-overwrite-$(now_stamp)"
+      local bak_rel="$(custom_folder_for trash "$pkg")/pre-overwrite-$(now_stamp)"; bak_rel="${bak_rel#/}"
       local saved_yes="$ASSUME_YES"; ASSUME_YES=1
       resolve_download_dir "$bak_rel" 1 >/dev/null || { ASSUME_YES="$saved_yes"; return 1; }
       ASSUME_YES="$saved_yes"
@@ -1218,8 +1375,7 @@ cmd_backup() {
   [ -n "$pkg" ] || { err "Cách dùng: adata backup <package> [--to <thư-mục-con-của-Download>] [--yes] [--compress]"; return 1; }
   require_package "$pkg" || return 1
   local to_input="$OPT_TO"
-  [ -z "$to_input" ] && to_input="$(get_recent_folder backup)"
-  [ -z "$to_input" ] && to_input="AndroidData/$pkg"
+  [ -z "$to_input" ] && to_input="$(custom_folder_for backup "$pkg")"
   resolve_download_dir "$to_input" 1 || return 1
   local base_abs="$DL_ABS" base_rel="$DL_REL"
   ensure_backend "$pkg" || return 1
@@ -1272,8 +1428,7 @@ cmd_restore() {
   [ -n "$pkg" ] || { err "Cách dùng: adata restore <package> [--from <thư-mục-con-của-Download>] [--backup <tên-backup>] [--yes]"; return 1; }
   require_package "$pkg" || return 1
   local from_input="$OPT_FROM"
-  [ -z "$from_input" ] && from_input="$(get_recent_folder backup)"
-  [ -z "$from_input" ] && from_input="AndroidData/$pkg"
+  [ -z "$from_input" ] && from_input="$(custom_folder_for restore "$pkg")"
   resolve_download_dir "$from_input" 0 || return 1
   local from_abs="$DL_ABS" from_rel="$DL_REL" bak_abs="" bak_name=""
   if [ -n "$OPT_BACKUP" ]; then
@@ -1421,8 +1576,7 @@ cmd_watch() {
   require_package "$pkg" || return 1
   rel="$(normalize_rel "$rel_in")" || { err "Thư mục theo dõi không hợp lệ: '$rel_in' (không dùng ..)."; return 1; }
   local to_input="$OPT_TO"
-  [ -z "$to_input" ] && to_input="$(get_recent_folder pull)"
-  [ -z "$to_input" ] && to_input="AndroidData/$pkg"
+  [ -z "$to_input" ] && to_input="$(custom_folder_for watch "$pkg")"
   resolve_download_dir "$to_input" 1 || return 1
   local dest_abs="$DL_ABS" dest_rel="$DL_REL"
   local interval="${OPT_INTERVAL:-$WATCH_INTERVAL_CFG}"
@@ -1439,7 +1593,7 @@ cmd_watch() {
   if [ "$OPT_ONCE" = "1" ]; then
     watch_once "$pkg" "$rel" "$dest_abs" "$state_file" "$interval"
     say "Theo dõi (một lần): đã copy $WATCH_COPIED file, bỏ qua $WATCH_SKIPPED, lỗi $WATCH_FAILED."
-    save_recent_folder pull "$dest_rel"
+    save_recent_folder watch "$dest_rel"
     log_op "watch-once" "$pkg" "$rel -> $dest_rel" "copied=$WATCH_COPIED skipped=$WATCH_SKIPPED failed=$WATCH_FAILED"
     [ "$WATCH_FAILED" -eq 0 ]
     return $?
@@ -1598,7 +1752,7 @@ cmd_rm() {
     warn "Xóa không sao lưu theo lựa chọn của bạn."
   else
     local to_input="$OPT_TO"
-    [ -z "$to_input" ] && to_input="AndroidData/$pkg/deleted-$(now_stamp)"
+    [ -z "$to_input" ] && to_input="$(custom_folder_for trash "$pkg")/deleted-$(now_stamp)"; to_input="${to_input#/}"
     local saved_yes2="$ASSUME_YES"; ASSUME_YES=1
     resolve_download_dir "$to_input" 1 || { ASSUME_YES="$saved_yes2"; return 1; }
     ASSUME_YES="$saved_yes2"
@@ -1898,6 +2052,9 @@ Cách dùng:
   adata rm <package> <đường-dẫn> [--to <thư-mục-con-sao-lưu-trước-khi-xóa>]
   adata update [--check] [--yes] [--force]
                              Kiểm tra/cập nhật bản mới từ GitHub (không hạ cấp)
+  adata config [show]        Xem thiết lập thư mục tùy chỉnh
+  adata config set <pull|push|backup|restore|watch|trash|log> <thư-mục-con>
+  adata config reset [purpose]
   adata install              Cài lệnh adata vào ~/.local/bin
   adata --help | --version
 
@@ -2055,7 +2212,7 @@ menu_browse() {
             local child="$name"; [ -n "$rel" ] && child="$rel/$name"
             say "File: Android/data/$CURRENT_PACKAGE/$child ($(human_size "$(remote_size "$CURRENT_PACKAGE" "$child")"))"
             if confirm "Copy file này ra thư mục con của Download?"; then
-              if choose_download_subfolder pull "$(get_recent_folder pull)"; then
+              if choose_download_subfolder pull "$(custom_folder_for pull "$CURRENT_PACKAGE")"; then
                 ASSUME_YES=0 CONFLICT_MODE="" cmd_pull "$CURRENT_PACKAGE" "$child" --to "$PICKED_REL"
               fi
             fi
@@ -2114,7 +2271,7 @@ $(parse_selection "$spec" "$total")
 EOF
   fi
   [ "${#chosen[@]}" -eq 0 ] && { warn "Chưa chọn mục nào hợp lệ."; return 1; }
-  choose_download_subfolder pull "$(get_recent_folder pull)" || { say "Đã hủy chọn thư mục đích."; return 1; }
+  choose_download_subfolder pull "$(custom_folder_for pull "$CURRENT_PACKAGE")" || { say "Đã hủy chọn thư mục đích."; return 1; }
   local flat_ans=""
   prompt_line "Giữ cấu trúc thư mục con? (Enter = giữ, f = trải phẳng)" flat_ans ""
   local idx2="" name="" child="" ok=0 fail=0
@@ -2133,7 +2290,7 @@ EOF
 
 menu_push() {
   require_current_package || return 1
-  choose_download_subfolder push "$(get_recent_folder push)" || { say "Đã hủy chọn thư mục nguồn."; return 1; }
+  choose_download_subfolder push "$(custom_folder_for push "$CURRENT_PACKAGE")" || { say "Đã hủy chọn thư mục nguồn."; return 1; }
   local src_rel="$PICKED_REL" src_abs="$PICKED_ABS"
   local recursive=""
   prompt_line "Quét đệ quy thư mục con sâu hơn? (Enter = có, n = chỉ cấp này)" recursive ""
@@ -2179,7 +2336,7 @@ EOF
 
 menu_backup() {
   require_current_package || return 1
-  choose_download_subfolder backup "$(get_recent_folder backup)" || { say "Đã hủy."; return 1; }
+  choose_download_subfolder backup "$(custom_folder_for backup "$CURRENT_PACKAGE")" || { say "Đã hủy."; return 1; }
   local comp=""
   prompt_line "Nén thêm thành .tar.gz? (y/N)" comp "N"
   if [ "$comp" = "y" ] || [ "$comp" = "Y" ]; then
@@ -2191,7 +2348,7 @@ menu_backup() {
 
 menu_restore() {
   require_current_package || return 1
-  choose_download_subfolder backup "$(get_recent_folder backup)" || { say "Đã hủy."; return 1; }
+  choose_download_subfolder restore "$(custom_folder_for restore "$CURRENT_PACKAGE")" || { say "Đã hủy."; return 1; }
   local from_rel="$PICKED_REL" from_abs="$PICKED_ABS"
   local -a backups=()
   local entry=""
@@ -2226,7 +2383,7 @@ menu_watch() {
   require_current_package || return 1
   local rel_in=""
   prompt_line "Thư mục con trong package để theo dõi (Enter = gốc package)" rel_in ""
-  choose_download_subfolder pull "$(get_recent_folder pull)" || { say "Đã hủy."; return 1; }
+  choose_download_subfolder pull "$(custom_folder_for pull "$CURRENT_PACKAGE")" || { say "Đã hủy."; return 1; }
   local interval=""
   prompt_line "Khoảng quét (giây)" interval "$WATCH_INTERVAL_CFG"
   ASSUME_YES=1 cmd_watch "$CURRENT_PACKAGE" "$rel_in" --to "$PICKED_REL" --interval "$interval" --yes
@@ -2255,43 +2412,58 @@ menu_modify() {
 
 menu_settings() {
   while true; do
-    screen_header "Cài đặt"
+    screen_header "Cài đặt - thư mục tùy chỉnh"
     say "Package hiện tại: ${CURRENT_PACKAGE:-chưa chọn}"
-    say "Thư mục đích copy ra gần nhất: $(download_display "$(get_recent_folder pull)")"
-    say "Thư mục nguồn đẩy vào gần nhất: $(download_display "$(get_recent_folder push)")"
-    say "Thư mục sao lưu gần nhất: $(download_display "$(get_recent_folder backup)")"
+    say "Thư mục tùy chỉnh hiện tại (thư mục con của Download):"
+    show_custom_folders
     say "Khoảng quét theo dõi: ${WATCH_INTERVAL_CFG}s"
-    say "1. Đổi thư mục đích copy ra mặc định"
-    say "2. Đổi thư mục nguồn đẩy vào mặc định"
-    say "3. Đổi thư mục sao lưu mặc định"
-    say "4. Đổi khoảng quét theo dõi"
-    say "5. Xóa lịch sử thao tác"
-    say "6. Bật/tắt tự kiểm tra cập nhật khi mở menu (hiện: $([ "$(config_get auto_update_check)" = "0" ] && printf tắt || printf bật))"
-    say "7. Bật/tắt xóa màn hình khi chọn mục menu (hiện: $([ "$(config_get clear_screen)" = "0" ] && printf tắt || printf bật))"
+    say "1. Đổi thư mục copy ra (đích)"
+    say "2. Đổi thư mục đẩy vào (nguồn)"
+    say "3. Đổi thư mục sao lưu (đích)"
+    say "4. Đổi thư mục khôi phục (nguồn bản sao lưu)"
+    say "5. Đổi thư mục theo dõi (đích file mới)"
+    say "6. Đổi thư mục sao lưu trước ghi đè/xóa"
+    say "7. Đổi thư mục xuất log chẩn đoán"
+    say "8. Đặt lại tất cả thư mục tùy chỉnh về mặc định"
+    say "9. Đổi khoảng quét theo dõi"
+    say "10. Xóa lịch sử thao tác"
+    say "11. Bật/tắt tự kiểm tra cập nhật khi mở menu (hiện: $([ "$(config_get auto_update_check)" = "0" ] && printf tắt || printf bật))"
+    say "12. Bật/tắt xóa màn hình khi chọn mục menu (hiện: $([ "$(config_get clear_screen)" = "0" ] && printf tắt || printf bật))"
     say "0. Quay lại"
     local choice=""
     prompt_line "Chọn" choice "0"
     case "$choice" in
-      1) choose_download_subfolder pull "$(get_recent_folder pull)" && say "Đã lưu thư mục đích copy ra: $(download_display "$PICKED_REL")" ;;
-      2) choose_download_subfolder push "$(get_recent_folder push)" && say "Đã lưu thư mục nguồn đẩy vào: $(download_display "$PICKED_REL")" ;;
-      3) choose_download_subfolder backup "$(get_recent_folder backup)" && say "Đã lưu thư mục sao lưu: $(download_display "$PICKED_REL")" ;;
-      4)
+      1) menu_set_custom_folder pull ;;
+      2) menu_set_custom_folder push ;;
+      3) menu_set_custom_folder backup ;;
+      4) menu_set_custom_folder restore ;;
+      5) menu_set_custom_folder watch ;;
+      6) menu_set_custom_folder trash ;;
+      7) menu_set_custom_folder log ;;
+      8)
+        local ans8=""
+        prompt_line "Đặt lại tất cả thư mục tùy chỉnh về mặc định? (y/N)" ans8 "N"
+        case "$ans8" in y|Y|yes|YES)
+          reset_custom_folder "" && say "Đã đặt lại tất cả thư mục tùy chỉnh về mặc định." ;;
+          *) say "Đã hủy đặt lại thư mục." ;;
+        esac ;;
+      9)
         local v=""
         prompt_line "Khoảng quét mới (giây)" v "$WATCH_INTERVAL_CFG"
         case "$v" in ''|*[!0-9]*) warn "Phải là số giây nguyên." ;;
           *) WATCH_INTERVAL_CFG="$v"; config_set watch_interval "$v" && say "Đã lưu khoảng quét: ${v}s" ;;
         esac ;;
-      5)
+      10)
         if confirm "Xóa toàn bộ lịch sử thao tác?"; then
           : > "$HISTORY_FILE" 2>/dev/null && say "Đã xóa lịch sử."
         fi ;;
-      6)
+      11)
         if [ "$(config_get auto_update_check)" = "0" ]; then
           config_set auto_update_check 1 && say "Đã bật tự kiểm tra cập nhật khi mở menu (tối đa 1 lần/ngày)."
         else
           config_set auto_update_check 0 && say "Đã tắt tự kiểm tra cập nhật. Vẫn kiểm tra tay được ở menu mục 16."
         fi ;;
-      7)
+      12)
         if [ "$(config_get clear_screen)" = "0" ]; then
           config_set clear_screen 1 && say "Đã bật xóa màn hình: chọn mục nào chỉ hiện nội dung mục đó."
         else
@@ -2311,7 +2483,7 @@ menu_history() {
     say "(Chưa có lịch sử)"
   fi
   if confirm "Xuất log chẩn đoán ra thư mục con của Download?"; then
-    choose_download_subfolder backup "AndroidData/logs" || { say "Đã hủy xuất log."; return 1; }
+    choose_download_subfolder log "$(custom_folder_for log "$CURRENT_PACKAGE")" || { say "Đã hủy xuất log."; return 1; }
     local out="$PICKED_ABS/adata-log-$(now_stamp).txt"
     mkdir -p "$PICKED_ABS"
     {
@@ -2451,6 +2623,7 @@ main() {
     rm|delete) shift; cmd_rm "$@" ;;
     install) cmd_install_self ;;
     update|check-update) shift; cmd_update "$@" ;;
+    config) shift; cmd_config "$@" ;;
     *)
       err "Lệnh không nhận diện được: $cmd"
       print_help >&2
