@@ -39,7 +39,7 @@ hash -r
 adata --version
 ```
 
-Chạy lại đúng lệnh trên để cập nhật lên bản mới nhất (`install.sh` xóa bản cũ trước và tải `adata.sh` với cache-busting để không dính bản stale).
+Chạy lại đúng lệnh trên để cập nhật lên bản mới nhất (`install.sh` xóa bản cũ trước và tải `adata.sh` với cache-busting để không dính bản stale). Hoặc cập nhật ngay trong script: menu mục **16** hoặc lệnh `adata update` (xem mục Cập nhật bên dưới).
 
 Hoặc giải nén file zip vào một thư mục, ví dụ `Download/adata-termux`, rồi:
 
@@ -56,6 +56,15 @@ adata --version
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
+
+## Cập nhật
+
+Khi mở menu, `adata` tự kiểm tra bản mới trên GitHub tối đa 1 lần/ngày (lỗi mạng thì bỏ qua, không làm chậm menu). Nếu có bản mới, đầu menu hiện dòng thông báo và mục 16 đổi thành **“Cập nhật lên bản mới x.y.z”**.
+
+- Menu mục **16**: kiểm tra, hỏi xác nhận, tải bản mới, kiểm tra `APP_VERSION` khớp và `bash -n` đạt, sao lưu bản cũ vào `~/.cache/adata/adata-<phiên-bản-cũ>.bak`, thay file nguyên tử, kiểm chứng `--version` rồi mở lại menu bằng bản mới.
+- CLI: `adata update --check` (chỉ kiểm tra; mã thoát 10 nếu có bản mới), `adata update` (hỏi xác nhận), `adata update --yes`, `adata update --force` (cài lại cùng phiên bản).
+- Không bao giờ hạ cấp: bản trên GitHub cũ hơn hoặc bằng bản đang dùng thì không cập nhật (trừ `--force` cài lại đúng cùng phiên bản).
+- Tắt tự kiểm tra: menu **13 → 6**, hoặc biến môi trường `ADATA_NO_UPDATE_CHECK=1`. Kiểm tra tay ở mục 16 vẫn hoạt động.
 
 ## Thiết lập ADB không dây lần đầu
 
@@ -98,6 +107,7 @@ Bộ chọn thư mục con dùng chung cho phép: liệt kê theo số (phân tr
 13. Cài đặt (thư mục con của Download cho từng thao tác, package yêu thích, lịch sử)
 14. Xem lịch sử thao tác và log chẩn đoán
 15. Hướng dẫn sử dụng và xử lý lỗi thường gặp
+16. Kiểm tra cập nhật / Cập nhật lên bản mới (khi có)
 0. Thoát
 ```
 

@@ -2,7 +2,7 @@
 # adata - Làm việc với Android/data/<package> trong Termux, KHÔNG dùng Shizuku/rish/root/máy tính.
 # Backend: (1) truy cập trực tiếp nếu đọc thử thật được, (2) ADB không dây trên chính điện thoại,
 # (3) báo lỗi rõ ràng + hướng dẫn dùng app Files thủ công. Không giả lập quyền shell.
-APP_VERSION="1.0.0"
+APP_VERSION="1.1.0"
 APP_NAME="adata"
 
 # --- Đường dẫn / cấu hình (env override chỉ để test; mặc định đúng Android/Termux) ---
@@ -26,6 +26,9 @@ ASSUME_YES=0
 CONFLICT_MODE=""      # overwrite | rename | skip
 USE_SHA256=1
 FLAT=0
+UPDATE_AVAILABLE=""   # phiên bản mới hơn APP_VERSION nếu kiểm tra thấy
+UPDATE_DONE=0
+REPO_RAW="${ADATA_REPO_RAW:-https://raw.githubusercontent.com/khahdihdz/adata/main}"
 
 # --- Tiện ích cơ bản ---
 say()  { printf '%s\n' "$*"; }
@@ -1631,6 +1634,174 @@ cmd_status() {
   return 2
 }
 
+
+# --- Cập nhật bản mới từ GitHub (không bao giờ hạ cấp) ---
+version_gt() { # version_gt a b -> 0 nếu a > b (so sánh số theo từng phần x.y.z)
+  local a="$1" b="$2" i x y
+  local -a pa pb
+  IFS='.' read -r -a pa <<< "$a"
+  IFS='.' read -r -a pb <<< "$b"
+  for i in 0 1 2 3; do
+    x="${pa[$i]:-0}"; y="${pb[$i]:-0}"
+    case "$x" in ''|*[!0-9]*) x=0 ;; esac
+    case "$y" in ''|*[!0-9]*) y=0 ;; esac
+    if [ "$x" -gt "$y" ]; then return 0; fi
+    if [ "$x" -lt "$y" ]; then return 1; fi
+  done
+  return 1
+}
+
+valid_version() {
+  case "$1" in ''|*[!0-9.]*|.*|*.|*..*) return 1 ;; *) return 0 ;; esac
+}
+
+fetch_remote_version() { # in phiên bản mới nhất trên GitHub, rỗng nếu không lấy được
+  command -v curl >/dev/null 2>&1 || return 1
+  local url="${ADATA_UPDATE_VERSION_URL:-$REPO_RAW/VERSION?v=$(date +%s 2>/dev/null || printf 0)}"
+  local v=""
+  v="$(curl -fsSL --max-time 10 -H 'Cache-Control: no-cache' "$url" 2>/dev/null | tr -d ' \t\r\n')"
+  valid_version "$v" || return 1
+  printf '%s' "$v"
+}
+
+# Kiểm tra cập nhật thầm lặng khi mở menu: tối đa 1 lần/ngày, lỗi mạng thì bỏ qua.
+check_update_cached() {
+  UPDATE_AVAILABLE=""
+  [ -n "${ADATA_NO_UPDATE_CHECK:-}" ] && return 0
+  [ "$(config_get auto_update_check)" = "0" ] && return 0
+  ensure_dirs || return 0
+  local cache="$CACHE_DIR/update_check" now last_ts="" last_ver=""
+  now="$(date +%s 2>/dev/null || printf 0)"
+  if [ -f "$cache" ]; then
+    read -r last_ts last_ver < "$cache" 2>/dev/null || true
+    case "$last_ts" in ''|*[!0-9]*) last_ts=0 ;; esac
+    if [ "$now" -gt 0 ] && [ $((now-last_ts)) -lt 86400 ] && valid_version "$last_ver"; then
+      if version_gt "$last_ver" "$APP_VERSION"; then UPDATE_AVAILABLE="$last_ver"; fi
+      return 0
+    fi
+  fi
+  local v=""
+  v="$(fetch_remote_version)" || return 0
+  printf '%s %s\n' "$now" "$v" > "$cache" 2>/dev/null || true
+  if version_gt "$v" "$APP_VERSION"; then UPDATE_AVAILABLE="$v"; fi
+  return 0
+}
+
+self_path() {
+  if [ -n "${ADATA_SELF_PATH:-}" ]; then printf '%s' "$ADATA_SELF_PATH"; return 0; fi
+  case "$0" in
+    */*) (cd "$(dirname "$0")" 2>/dev/null && printf '%s/%s' "$(pwd)" "$(basename "$0")") ;;
+    *) command -v "$0" 2>/dev/null || printf '%s' "$0" ;;
+  esac
+}
+
+cmd_update() { # [--check] [--yes] [--force]
+  local check_only=0 force=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --check) check_only=1 ;;
+      --yes) ASSUME_YES=1 ;;
+      --force) force=1 ;;
+      *) err "Cờ không nhận diện được: $1 (xem adata --help)"; return 1 ;;
+    esac
+    shift
+  done
+  UPDATE_DONE=0
+  if ! command -v curl >/dev/null 2>&1; then
+    err "Chưa có curl để kiểm tra cập nhật. Chạy: pkg install curl"
+    return 1
+  fi
+  say "Đang kiểm tra bản mới trên GitHub (bản đang dùng: $APP_VERSION)..."
+  local remote=""
+  remote="$(fetch_remote_version)" || { err "Không lấy được thông tin phiên bản từ GitHub. Kiểm tra mạng rồi thử lại."; return 1; }
+  ensure_dirs && printf '%s %s\n' "$(date +%s 2>/dev/null || printf 0)" "$remote" > "$CACHE_DIR/update_check" 2>/dev/null || true
+  if ! version_gt "$remote" "$APP_VERSION"; then
+    UPDATE_AVAILABLE=""
+    if [ "$remote" = "$APP_VERSION" ] && [ "$force" = "1" ] && [ "$check_only" = "0" ]; then
+      say "Đã là bản mới nhất ($APP_VERSION), --force nên cài lại bản này."
+    else
+      say "Đã là bản mới nhất: adata $APP_VERSION (GitHub: $remote). Không cập nhật, không hạ cấp."
+      return 0
+    fi
+  else
+    UPDATE_AVAILABLE="$remote"
+    say "Có bản mới: adata $remote (đang dùng $APP_VERSION)."
+    if [ "$check_only" = "1" ]; then
+      say "Chạy 'adata update' hoặc vào menu mục 16 để cập nhật."
+      return 10
+    fi
+  fi
+  if ! confirm "Cập nhật lên adata $remote ngay?"; then
+    say "Đã hủy cập nhật. Bản đang dùng vẫn là $APP_VERSION."
+    return 0
+  fi
+  # Tải script mới (thử lại tối đa 3 lần phòng raw GitHub phục vụ bản stale).
+  ensure_dirs || return 1
+  local tmp="$CACHE_DIR/adata-update.tmp.$$" attempt=1 got_ver=""
+  while [ "$attempt" -le 3 ]; do
+    local url="${ADATA_UPDATE_SCRIPT_URL:-$REPO_RAW/adata.sh?v=$(date +%s 2>/dev/null || printf 0)-$attempt}"
+    if curl -fsSL --max-time 60 -H 'Cache-Control: no-cache' "$url" -o "$tmp" 2>/dev/null; then
+      got_ver="$(grep -m1 '^APP_VERSION=' "$tmp" 2>/dev/null | cut -d'"' -f2)"
+      if [ "$got_ver" = "$remote" ] && bash -n "$tmp" 2>/dev/null; then break; fi
+      warn "Bản tải về chưa khớp phiên bản $remote (nhận được: ${got_ver:-không rõ}), thử lại..."
+    else
+      warn "Tải bản mới thất bại, thử lại..."
+    fi
+    attempt=$((attempt+1))
+    [ "$attempt" -le 3 ] && sleep 2
+  done
+  if [ "$got_ver" != "$remote" ] || ! bash -n "$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    err "Không tải được bản adata $remote hợp lệ. Bản đang dùng $APP_VERSION vẫn nguyên vẹn."
+    return 1
+  fi
+  if ! version_gt "$got_ver" "$APP_VERSION" && [ "$force" != "1" ]; then
+    rm -f "$tmp"
+    err "Bản tải về ($got_ver) không mới hơn bản đang dùng ($APP_VERSION). Đã hủy để không hạ cấp."
+    return 1
+  fi
+  local dest="" dest_dir="" staged="" backup=""
+  dest="$(self_path)"
+  dest_dir="$(dirname "$dest")"
+  if [ ! -w "$dest_dir" ]; then
+    rm -f "$tmp"
+    err "Không ghi được vào $dest_dir để cập nhật. Chạy lại lệnh cài: curl -fsSL $REPO_RAW/install.sh | bash"
+    return 1
+  fi
+  backup="$CACHE_DIR/adata-$APP_VERSION.bak"
+  cp "$dest" "$backup" 2>/dev/null || backup="(không sao lưu được)"
+  staged="$dest_dir/.adata-update.$$"
+  if ! cp "$tmp" "$staged" || ! chmod +x "$staged" || ! mv "$staged" "$dest"; then
+    rm -f "$tmp" "$staged"
+    err "Thay file script thất bại. Bản cũ sao lưu tại: $backup"
+    return 1
+  fi
+  rm -f "$tmp"
+  local out=""
+  out="$(bash "$dest" --version 2>/dev/null)"
+  case "$out" in
+    *"$remote"*) ;;
+    *) err "Cập nhật xong nhưng kiểm chứng --version không khớp ($out). Bản cũ sao lưu tại: $backup"; return 1 ;;
+  esac
+  UPDATE_AVAILABLE=""
+  UPDATE_DONE=1
+  rm -f "$CACHE_DIR/update_check"
+  log_op update "" "$APP_VERSION -> $remote" ok
+  say "Đã cập nhật adata $APP_VERSION -> $remote tại $dest"
+  say "Kiểm chứng: $out"
+  say "Bản cũ sao lưu tại: $backup"
+  return 0
+}
+
+menu_update() {
+  if cmd_update; then
+    if [ "$UPDATE_DONE" = "1" ]; then
+      say "Đang mở lại menu bằng bản mới..."
+      exec bash "$(self_path)"
+    fi
+  fi
+}
+
 # --- Trợ giúp / cài đặt ---
 print_help() {
   cat <<EOF
@@ -1652,6 +1823,8 @@ Cách dùng:
   adata watch <package> [thư-mục-con] [--to <thư-mục-con-của-Download>] [--interval <giây>] [--once]
   adata mv <package> <cũ> <mới>
   adata rm <package> <đường-dẫn> [--to <thư-mục-con-sao-lưu-trước-khi-xóa>]
+  adata update [--check] [--yes] [--force]
+                             Kiểm tra/cập nhật bản mới từ GitHub (không hạ cấp)
   adata install              Cài lệnh adata vào ~/.local/bin
   adata --help | --version
 
@@ -2022,6 +2195,7 @@ menu_settings() {
     say "3. Đổi thư mục sao lưu mặc định"
     say "4. Đổi khoảng quét theo dõi"
     say "5. Xóa lịch sử thao tác"
+    say "6. Bật/tắt tự kiểm tra cập nhật khi mở menu (hiện: $([ "$(config_get auto_update_check)" = "0" ] && printf tắt || printf bật))"
     say "0. Quay lại"
     local choice=""
     prompt_line "Chọn" choice "0"
@@ -2038,6 +2212,12 @@ menu_settings() {
       5)
         if confirm "Xóa toàn bộ lịch sử thao tác?"; then
           : > "$HISTORY_FILE" 2>/dev/null && say "Đã xóa lịch sử."
+        fi ;;
+      6)
+        if [ "$(config_get auto_update_check)" = "0" ]; then
+          config_set auto_update_check 1 && say "Đã bật tự kiểm tra cập nhật khi mở menu (tối đa 1 lần/ngày)."
+        else
+          config_set auto_update_check 0 && say "Đã tắt tự kiểm tra cập nhật. Vẫn kiểm tra tay được ở menu mục 16."
         fi ;;
       0) return 0 ;;
       *) warn "Lựa chọn không hợp lệ." ;;
@@ -2072,6 +2252,7 @@ menu_history() {
 
 menu_main() {
   load_config
+  check_update_cached
   trap 'say ""; say "Đã thoát adata."; exit 0' INT
   while true; do
     # Xác định backend hiển thị (không ép kết nối)
@@ -2087,6 +2268,7 @@ menu_main() {
     say "Package hiện tại: ${CURRENT_PACKAGE:-chưa chọn}"
     say "Backend đang dùng: $backend_disp"
     if [ -n "$CURRENT_PACKAGE" ]; then say "Thư mục đích: $(pkg_root "$CURRENT_PACKAGE")"; fi
+    if [ -n "$UPDATE_AVAILABLE" ]; then say "Có bản mới: adata $UPDATE_AVAILABLE (đang dùng $APP_VERSION) - chọn mục 16 để cập nhật."; fi
     say "1. Chọn / đổi package"
     say "2. Kiểm tra trạng thái và chẩn đoán quyền truy cập"
     say "3. Thiết lập ADB không dây (ghép nối + kết nối)"
@@ -2102,6 +2284,7 @@ menu_main() {
     say "13. Cài đặt (thư mục con của Download cho từng thao tác, package yêu thích, lịch sử)"
     say "14. Xem lịch sử thao tác và log chẩn đoán"
     say "15. Hướng dẫn sử dụng và xử lý lỗi thường gặp"
+    if [ -n "$UPDATE_AVAILABLE" ]; then say "16. Cập nhật lên bản mới $UPDATE_AVAILABLE"; else say "16. Kiểm tra cập nhật"; fi
     say "0. Thoát"
     local choice=""
     printf 'Chọn mục: '
@@ -2149,6 +2332,7 @@ menu_main() {
       13) menu_settings ;;
       14) menu_history ;;
       15) print_guide ;;
+      16) menu_update ;;
       0) say "Đã thoát adata."; return 0 ;;
       '') ;;
       *) warn "Mục không hợp lệ: $choice" ;;
@@ -2177,6 +2361,7 @@ main() {
     mv|rename) shift; cmd_mv "$@" ;;
     rm|delete) shift; cmd_rm "$@" ;;
     install) cmd_install_self ;;
+    update|check-update) shift; cmd_update "$@" ;;
     *)
       err "Lệnh không nhận diện được: $cmd"
       print_help >&2

@@ -28,6 +28,7 @@ export HOME="$TMP/home"
 export ADATA_DOWNLOAD_ROOT="$TMP/Download"
 export ADATA_ANDROID_DATA_ROOT="$TMP/Android/data"
 export ADATA_STABLE_WAIT=0
+export ADATA_NO_UPDATE_CHECK=1  # test không gọi mạng thật; mục update tự bật lại khi cần
 PKG="com.example.app"
 mkdir -p "$HOME" "$ADATA_DOWNLOAD_ROOT" "$ADATA_ANDROID_DATA_ROOT/$PKG/files/sub" \
          "$ADATA_ANDROID_DATA_ROOT/$PKG/empty dir"
@@ -105,7 +106,7 @@ run() { bash "$ADATA" "$@"; }
 OUT="$TMP/out.txt"
 
 # ---------- Cơ bản ----------
-run --version > "$OUT" 2>&1; check "--version in 1.0.0" contains "$OUT" "adata 1.0.0"
+run --version > "$OUT" 2>&1; check "--version in 1.1.0" contains "$OUT" "adata 1.1.0"
 run --help > "$OUT" 2>&1; check "--help có pull --to thư mục con" contains "$OUT" "--to Game/Save/2026"
 check_not "package sai bị từ chối" run pull "../etc" files/save.dat --to X --yes
 check_not "package có khoảng trắng bị từ chối" run list "com example.app"
@@ -223,16 +224,16 @@ check "push vào gốc package không cần thư mục đích" contains "$ADATA_
 FAKE_HOME="$TMP/fake-home"; mkdir -p "$FAKE_HOME"
 HOME="$FAKE_HOME" bash "$ROOT_DIR/install.sh" > "$OUT" 2>&1
 check "install.sh cài vào ~/.local/bin/adata" test -x "$FAKE_HOME/.local/bin/adata"
-check "install.sh đọc lại APP_VERSION" contains "$OUT" "Đã cài adata 1.0.0"
+check "install.sh đọc lại APP_VERSION" contains "$OUT" "Đã cài adata 1.1.0"
 check "install.sh nhắc hash -r" contains "$OUT" "hash -r"
 HOME="$FAKE_HOME" bash "$FAKE_HOME/.local/bin/adata" --version > "$OUT" 2>&1
-check "bản đã cài chạy --version" contains "$OUT" "adata 1.0.0"
+check "bản đã cài chạy --version" contains "$OUT" "adata 1.1.0"
 # install.sh qua curl pipe: không có adata.sh cạnh nó thì tải từ URL (mock bằng file://)
 FAKE_HOME2="$TMP/fake-home2"; mkdir -p "$FAKE_HOME2"
 HOME="$FAKE_HOME2" ADATA_INSTALL_URL="file://$ROOT_DIR/adata.sh" bash -s < "$ROOT_DIR/install.sh" > "$OUT" 2>&1
 check "install.sh qua pipe tải adata.sh từ URL rồi cài" test -x "$FAKE_HOME2/.local/bin/adata"
-check "install.sh qua pipe đúng phiên bản" contains "$OUT" "Đã cài adata 1.0.0"
-check "VERSION khớp APP_VERSION" contains "$ROOT_DIR/VERSION" "1.0.0"
+check "install.sh qua pipe đúng phiên bản" contains "$OUT" "Đã cài adata 1.1.0"
+check "VERSION khớp APP_VERSION" contains "$ROOT_DIR/VERSION" "1.1.0"
 
 # ---------- Backend ADB (mock) ----------
 export ADATA_BACKEND=adb
@@ -272,6 +273,35 @@ unset ADATA_BACKEND
 check_not "thiếu adb + backend adb thì thất bại rõ ràng" env ADATA_BACKEND=adb ADATA_ADB_BIN=/nonexistent/adb bash "$ADATA" list "$PKG"
 env ADATA_BACKEND=adb ADATA_ADB_BIN=/nonexistent/adb bash "$ADATA" list "$PKG" > "$OUT" 2>&1 || true
 check "thiếu adb gợi ý pkg install android-tools" contains "$OUT" "pkg install android-tools"
+
+# ---------- Cập nhật bản mới (mock GitHub bằng file://) ----------
+UPD_DIR="$TMP/update-mock"; mkdir -p "$UPD_DIR"
+printf '1.2.0\n' > "$UPD_DIR/VERSION"
+sed 's/^APP_VERSION="1.1.0"/APP_VERSION="1.2.0"/' "$ADATA" > "$UPD_DIR/adata.sh"
+cp "$ADATA" "$UPD_DIR/adata-installed"
+export ADATA_UPDATE_VERSION_URL="file://$UPD_DIR/VERSION"
+export ADATA_UPDATE_SCRIPT_URL="file://$UPD_DIR/adata.sh"
+export ADATA_SELF_PATH="$UPD_DIR/adata-installed"
+run update --check > "$OUT" 2>&1; UPD_RC=$?
+check "update --check báo có bản mới (mã thoát 10)" test "$UPD_RC" = "10"
+check "update --check hiện phiên bản mới" contains "$OUT" "Có bản mới: adata 1.2.0"
+run update --yes > "$OUT" 2>&1
+check "update --yes cập nhật thành công" contains "$OUT" "Đã cập nhật adata 1.1.0 -> 1.2.0"
+check "file đã cập nhật đúng APP_VERSION mới" contains "$UPD_DIR/adata-installed" 'APP_VERSION="1.2.0"'
+check "bản cũ được sao lưu" test -f "$HOME/.cache/adata/adata-1.1.0.bak"
+printf '1.0.0\n' > "$UPD_DIR/VERSION"
+run update --yes > "$OUT" 2>&1
+check "không hạ cấp khi GitHub cũ hơn" contains "$OUT" "Không cập nhật, không hạ cấp"
+check "file giữ nguyên sau khi từ chối hạ cấp" contains "$UPD_DIR/adata-installed" 'APP_VERSION="1.2.0"'
+printf '1.1.0\n' > "$UPD_DIR/VERSION"
+run update --check > "$OUT" 2>&1; UPD_RC=$?
+check "update --check khi đã mới nhất (mã thoát 0)" test "$UPD_RC" = "0"
+# Menu hiện mục 16 + thông báo bản mới từ cache
+printf '%s 9.9.9\n' "$(date +%s)" > "$HOME/.cache/adata/update_check"
+printf '0\n' | env -u ADATA_NO_UPDATE_CHECK bash "$ADATA" > "$OUT" 2>&1
+check "menu hiện thông báo có bản mới" contains "$OUT" "Có bản mới: adata 9.9.9"
+check "menu mục 16 là cập nhật lên bản mới" contains "$OUT" "16. Cập nhật lên bản mới 9.9.9"
+unset ADATA_UPDATE_VERSION_URL ADATA_UPDATE_SCRIPT_URL ADATA_SELF_PATH
 
 # ---------- Tổng kết ----------
 printf '\n=== Kết quả test: %d pass, %d fail (tổng %d) ===\n' "$PASS" "$FAIL" "$((PASS+FAIL))"
