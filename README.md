@@ -1,22 +1,24 @@
-<p align="center"><img src="assets/logo.svg" alt="adata - Android/data trong Termux, không Shizuku" width="640"></p>
+<p align="center"><img src="assets/logo.svg" alt="adata - Android trong Termux, không Shizuku" width="640"></p>
 
-# adata — Làm việc với `Android/data/<package>` trong Termux, không dùng Shizuku
+# adata — Làm việc với thư mục `Android` trong Termux, không dùng Shizuku
 
-`adata` là menu script Termux tiếng Việt để liệt kê, tìm, copy ra, đẩy vào, sao lưu, khôi phục, theo dõi và quản lý file trong thư mục:
+`adata` là menu script Termux tiếng Việt để liệt kê, tìm, copy ra, đẩy vào, sao lưu, khôi phục, theo dõi và quản lý file trong toàn bộ thư mục:
 
 ```text
-/sdcard/Android/data/<package>/
+/sdcard/Android/
 ```
+
+Menu mặc định mở ở gốc `Android`, không cố định vào `Android/data/<package>`. Bạn có thể làm việc với `Android/data/<package>`, `Android/obb/<package>`, `Android/media/<package>` hoặc bất kỳ thư mục con nào khác của `Android`.
 
 **Không dùng Shizuku, không `rish`, không root, không cần máy tính.**
 
 ## Giới hạn thật của Android (đọc trước)
 
-Từ Android 11 trở lên, Termux là app thường nên thường **không đọc/ghi trực tiếp được** `Android/data/<package>` của app khác do scoped storage. Không có cách nào trong Termux tự biến mình thành quyền shell nếu không có Shizuku/root/ADB — script đặt tên `rish` cũng chỉ chạy bằng quyền của Termux.
+Từ Android 11 trở lên, Termux là app thường nên thường **không đọc/ghi trực tiếp được** `Android/data/<package>` hoặc `Android/obb/<package>` của app khác do scoped storage. Không có cách nào trong Termux tự biến mình thành quyền shell nếu không có Shizuku/root/ADB — script đặt tên `rish` cũng chỉ chạy bằng quyền của Termux.
 
 Vì vậy `adata` dùng thứ tự backend sau:
 
-1. **Trực tiếp** — chỉ khi đọc thử thật sự được (máy/Android cũ hoặc thư mục được phép).
+1. **Trực tiếp** — chỉ khi đọc thử thật sự được (máy/Android cũ hoặc thư mục được phép). Nếu đã kết nối ADB, script ưu tiên ADB cho gốc `Android` và các nhánh `data`/`obb`/`media`, vì Termux có thể liệt kê được gốc nhưng vẫn bị chặn khi đi sâu vào dữ liệu app.
 2. **ADB không dây trên chính điện thoại** — Termux cài `android-tools`, bạn bật Gỡ lỗi không dây và ghép nối bằng mã 6 số một lần, sau đó script dùng `adb connect` / `adb shell` / `adb pull` / `adb push`. Đây là cách chính.
 3. Nếu cả hai đều không được, script **báo rõ lý do** và hướng dẫn mở app **Files** của hệ thống để copy thủ công. Không báo thành công giả.
 
@@ -59,25 +61,46 @@ export PATH="$HOME/.local/bin:$PATH"
 ```
 
 
+## Thư mục làm việc trong Android
+
+Menu mục **1** chọn thư mục làm việc. Enter hoặc số `0` là gốc `Android`; các thư mục đã dùng gần đây được liệt kê để chọn nhanh. Package đã dùng ở bản cũ tự hiện thành `data/<package>` trong danh sách gần đây, nhưng menu không còn tự cố định vào package cũ.
+
+Bạn có thể nhập mọi cách viết sau:
+
+```text
+.                              Android
+data/com.example.app           Android/data/com.example.app
+obb/com.example.app            Android/obb/com.example.app
+media/com.example.app          Android/media/com.example.app
+ThuMucKhac/ThuMucCon           Android/ThuMucKhac/ThuMucCon
+Android/data/com.example.app   Android/data/com.example.app
+/sdcard/Android/obb/com.example.app
+com.example.app                tương thích bản cũ: data/com.example.app
+```
+
+Khi duyệt ở menu mục **5**, nhập `..` để lên thư mục cha (kể cả từ `data/<package>` lên `data`, rồi lên `Android`) và nhập `c` để đặt thư mục đang xem làm thư mục làm việc. Push/restore có thể tạo thư mục đích chưa tồn tại nếu backend ghi được.
+
+Để tránh thao tác nhầm trên dữ liệu của nhiều app, script không cho xóa/đổi tên `Android`, `Android/data`, `Android/obb`, `Android/media`, cũng không sao lưu/khôi phục toàn bộ các thư mục hệ thống đó. Hãy chọn thư mục cụ thể như `data/<package>`, `obb/<package>` hoặc `media/<package>` cho sao lưu/khôi phục. Copy toàn bộ một thư mục hệ thống vẫn được nhưng script cảnh báo dung lượng và hỏi xác nhận trừ khi dùng `--yes`.
+
 ## Thiết lập thư mục tùy chỉnh
 
-Menu **13 (Cài đặt)** hiển thị và cho đổi thư mục con của `Download` riêng cho từng thao tác: copy ra, đẩy vào, sao lưu, khôi phục, theo dõi, sao lưu trước ghi đè/xóa và xuất log. Mỗi thư mục đổi bằng bộ chọn thư mục con hoặc nhập trực tiếp đường dẫn tương đối nhiều cấp, ví dụ `Game/Save/2026`. Đường dẫn hỗ trợ `{package}` để tự thay bằng package hiện tại, ví dụ `Game/Save/{package}`; nhập `.` nghĩa là gốc `Download`. Thiết lập lưu trong `~/.config/adata/config` (`folder_pull`, `folder_push`, ...) và được dùng làm thư mục mặc định cho cả menu lẫn CLI khi không truyền `--to`/`--from`. Menu 13 → 8 đặt lại tất cả về mặc định.
+Menu **13 (Cài đặt)** hiển thị và cho đổi thư mục con của `Download` riêng cho từng thao tác: copy ra, đẩy vào, sao lưu, khôi phục, theo dõi, sao lưu trước ghi đè/xóa và xuất log. Mỗi thư mục đổi bằng bộ chọn thư mục con hoặc nhập trực tiếp đường dẫn tương đối nhiều cấp, ví dụ `Game/Save/2026`. Đường dẫn hỗ trợ `{android}` (ví dụ `Android/obb/com.example.app`), `{target}` (ví dụ `obb/com.example.app`) và `{package}` (ví dụ `com.example.app`), chẳng hạn `Game/Save/{package}`; nhập `.` nghĩa là gốc `Download`. Thiết lập lưu trong `~/.config/adata/config` (`folder_pull`, `folder_push`, ...) và được dùng làm thư mục mặc định cho cả menu lẫn CLI khi không truyền `--to`/`--from`. Menu 13 → 8 đặt lại tất cả về mặc định.
 
 CLI tương đương:
 
 ```bash
 adata config show
 adata config set pull Game/Save/{package}
-adata config set backup AndroidData/backup
+adata config set backup {android}/backup
 adata config reset pull
 adata config reset
 ```
 
 ## Hiển thị menu
 
-Logo ADATA hiển thị ở đầu **tất cả các menu lựa chọn**: menu chính, màn hình từng mục, bộ chọn thư mục con của `Download`, duyệt thư mục package, Cài đặt và màn hình thiết lập thư mục tùy chỉnh.
+Logo ADATA hiển thị ở đầu **tất cả các menu lựa chọn**: menu chính, màn hình từng mục, bộ chọn thư mục con của `Download`, duyệt thư mục trong Android, Cài đặt và màn hình thiết lập thư mục tùy chỉnh.
 
-Menu hiển thị theo từng màn hình rõ ràng: khi bạn chọn một mục, nội dung menu trước đó được **xóa khỏi màn hình**, chỉ còn tiêu đề `=== adata <phiên-bản> | Mục <số>: <tên mục> ===` và nội dung thực thi của lựa chọn hiện tại. Thực thi xong, script dừng ở dòng “Nhấn Enter để quay lại menu chính...” để bạn đọc kết quả; nhấn Enter thì màn hình lại được xóa và chỉ hiện menu chính. Các màn hình con (chọn thư mục con của Download, liệt kê thư mục package, Cài đặt) cũng xóa nội dung cũ mỗi lần vẽ lại.
+Menu hiển thị theo từng màn hình rõ ràng: khi bạn chọn một mục, nội dung menu trước đó được **xóa khỏi màn hình**, chỉ còn tiêu đề `=== adata <phiên-bản> | Mục <số>: <tên mục> ===` và nội dung thực thi của lựa chọn hiện tại. Thực thi xong, script dừng ở dòng “Nhấn Enter để quay lại menu chính...” để bạn đọc kết quả; nhấn Enter thì màn hình lại được xóa và chỉ hiện menu chính. Các màn hình con (chọn thư mục con của Download, liệt kê thư mục trong Android, Cài đặt) cũng xóa nội dung cũ mỗi lần vẽ lại.
 
 Muốn giữ nội dung cũ để cuộn xem lại thì tắt ở menu **13 → 12**, hoặc đặt biến môi trường `ADATA_NO_CLEAR=1`. Khi chạy không tương tác (pipe/CLI) script không in mã xóa màn hình.
 
@@ -116,19 +139,19 @@ Bộ chọn thư mục con dùng chung cho phép: liệt kê theo số (phân tr
 ## Menu
 
 ```text
-1. Chọn / đổi package
+1. Chọn thư mục làm việc trong Android
 2. Kiểm tra trạng thái và chẩn đoán quyền truy cập
 3. Thiết lập ADB không dây (ghép nối + kết nối)
 4. Kết nối lại ADB không dây
 5. Liệt kê thư mục và file (chọn theo số, phân trang)
 6. Tìm file theo tên hoặc đuôi file
 7. Copy file/thư mục ra thư mục con của Download
-8. Đẩy file/thư mục từ thư mục con của Download vào Android/data/<package>
-9. Sao lưu toàn bộ thư mục package
+8. Đẩy file/thư mục từ thư mục con của Download vào Android
+9. Sao lưu toàn bộ thư mục làm việc
 10. Khôi phục từ bản sao lưu
 11. Theo dõi thư mục, tự copy file mới ra thư mục con của Download
 12. Đổi tên / di chuyển / xóa (có xác nhận, có sao lưu trước)
-13. Cài đặt (thư mục con của Download cho từng thao tác, package yêu thích, lịch sử)
+13. Cài đặt (thư mục con của Download cho từng thao tác, lịch sử)
 14. Xem lịch sử thao tác và log chẩn đoán
 15. Hướng dẫn sử dụng và xử lý lỗi thường gặp
 16. Kiểm tra cập nhật / Cập nhật lên bản mới (khi có)
@@ -137,57 +160,69 @@ Bộ chọn thư mục con dùng chung cho phép: liệt kê theo số (phân tr
 
 ## CLI
 
+Tham số `<thư-mục-Android>` dùng cùng cách viết như menu mục 1: `.` là gốc `Android`, `data/<package>`, `obb/<package>`, `media/<package>`, thư mục con khác, hoặc package trần để tương thích bản cũ.
+
 ```bash
-adata                      # mở menu
-adata status [package]
+adata                      # mở menu, mặc định ở Android
+adata status [thư-mục-Android]
 adata adb-setup
 adata adb-connect
-adata list [package] [thư-mục-con]
-adata find <package> <từ-khóa> [thư-mục-con]
-adata pull <package> <đường-dẫn-trong-package> [--to <thư-mục-con-của-Download>]
-adata push <package> <file-trong-Download> [thư-mục-con-đích] [--from <thư-mục-con-của-Download>]
-adata backup <package> [--to <thư-mục-con-của-Download>] [--compress]
-adata restore <package> [--from <thư-mục-con-của-Download>] [--backup <tên-backup>]
-adata watch <package> [thư-mục-con] [--to <thư-mục-con-của-Download>] [--interval <giây>] [--once]
-adata mv <package> <cũ> <mới>
-adata rm <package> <đường-dẫn>
+adata list [thư-mục-Android] [thư-mục-con]
+adata find <thư-mục-Android> <từ-khóa> [thư-mục-con]
+adata pull <thư-mục-Android> <đường-dẫn-trong-thư-mục> [--to <thư-mục-con-của-Download>]
+adata push <thư-mục-Android> <file-trong-Download> [thư-mục-con-đích] [--from <thư-mục-con-của-Download>]
+adata backup <thư-mục-Android> [--to <thư-mục-con-của-Download>] [--compress]
+adata restore <thư-mục-Android> [--from <thư-mục-con-của-Download>] [--backup <tên-backup>]
+adata watch <thư-mục-Android> [thư-mục-con] [--to <thư-mục-con-của-Download>] [--interval <giây>] [--once]
+adata mv <thư-mục-Android> <cũ> <mới>
+adata rm <thư-mục-Android> <đường-dẫn>
 adata install
 adata --help
 adata --version
 ```
 
-Ví dụ thư mục con:
+Ví dụ:
 
 ```bash
-# Copy vào Download/Game/Save/2026/save.dat
+# Liệt kê gốc Android: data, obb, media và các thư mục khác
+adata list .
+
+# Liệt kê Android/obb/com.example.app
+adata list obb/com.example.app
+
+# Copy từ Android/media/com.example.app vào Download/Anh/2026/
+adata pull media/com.example.app anh.jpg --to Anh/2026 --yes
+
+# Tương thích bản cũ: package trần nghĩa là data/com.example.app
 adata pull com.example.app files/save.dat --to Game/Save/2026 --yes
 
-# Lấy file từ Download/Game/Save/save.dat đẩy vào Android/data/com.example.app/files/
-adata push com.example.app save.dat files --from Game/Save --yes
+# Đẩy từ Download/Game/Save/save.dat vào Android/data/com.example.app/files/
+adata push data/com.example.app save.dat files --from Game/Save --yes
 
-# Sao lưu vào Download/MyBackups/2026/backup-<ngày-giờ>/
-adata backup com.example.app --to MyBackups/2026 --yes
+# Sao lưu Android/obb/com.example.app vào Download/MyBackups/2026/
+adata backup obb/com.example.app --to MyBackups/2026 --yes
 
 # Khôi phục bản backup mới nhất trong Download/MyBackups/2026/
-adata restore com.example.app --from MyBackups/2026 --yes
+adata restore obb/com.example.app --from MyBackups/2026 --yes
 ```
 
 Cờ chung: `--yes` (đồng ý tạo thư mục đích/xác nhận khi chạy không tương tác), `--overwrite` / `--rename` / `--skip` (xử lý file đích đã tồn tại khi pull), `--flat` (copy trải phẳng thay vì giữ cấu trúc thư mục con), `--no-sha256` (chỉ đối chiếu dung lượng), `--no-backup` (không sao lưu trước ghi đè/xóa — nguy hiểm, có cảnh báo).
 
 ## An toàn dữ liệu
 
-- Validate package và mọi đường dẫn; chặn `..` thoát khỏi `Android/data/<package>` và thoát khỏi `Download`; không xóa/đổi tên chính thư mục gốc của package.
+- Validate mọi đường dẫn; chặn `..` thoát khỏi thư mục làm việc trong `Android` và thoát khỏi `Download`; không xóa/đổi tên `Android`, `Android/data`, `Android/obb` hoặc `Android/media`.
 - Copy ra qua file tạm `.part`, đối chiếu dung lượng và SHA-256 (khi khả thi) rồi mới đổi tên thành file thật. File đang được app ghi dở (dung lượng còn thay đổi) sẽ bị dừng và cảnh báo.
 - File đích đã tồn tại không bao giờ bị ghi đè im lặng: hỏi ghi đè / đổi tên tự động / bỏ qua.
-- Đẩy vào ghi đè thì sao lưu file cũ ra `Download/AndroidData/<package>/pre-overwrite-<ngày-giờ>/` trước; xóa thì sao lưu ra `Download/AndroidData/<package>/deleted-<ngày-giờ>/` và phải gõ `XOA` hoặc tên file để xác nhận.
-- Khôi phục sao lưu trạng thái hiện tại thành `pre-restore-<ngày-giờ>/` trước, không xóa file thừa trong package.
+- Đẩy vào ghi đè thì sao lưu file cũ ra `Download/Android/<thư-mục-làm-việc>/pre-overwrite-<ngày-giờ>/` trước; xóa thì sao lưu ra `Download/Android/<thư-mục-làm-việc>/deleted-<ngày-giờ>/` và phải gõ `XOA` hoặc tên file để xác nhận.
+- Khôi phục sao lưu trạng thái hiện tại thành `pre-restore-<ngày-giờ>/` trước, không xóa file thừa trong thư mục đích.
 - Hãy đóng app đích trước khi đẩy/khôi phục dữ liệu của nó, nếu không app có thể ghi đè ngược lại.
 
 ## Dữ liệu của adata
 
 ```text
-~/.config/adata/config            cấu hình (package hiện tại, khoảng quét)
-~/.config/adata/packages          package đã dùng gần đây
+~/.config/adata/config            cấu hình (thư mục làm việc, khoảng quét)
+~/.config/adata/targets           thư mục Android đã dùng gần đây
+~/.config/adata/packages          package bản cũ, chỉ để hiện thành data/<package>
 ~/.config/adata/recent_pull       thư mục con đích copy ra gần đây
 ~/.config/adata/recent_push       thư mục con nguồn đẩy vào gần đây
 ~/.config/adata/recent_backup     thư mục con sao lưu gần đây
@@ -200,7 +235,7 @@ Cờ chung: `--yes` (đồng ý tạo thư mục đích/xác nhận khi chạy k
 
 - **Ghép nối thất bại:** mã hết hạn/đổi nhanh, hoặc nhập cổng kết nối thay vì cổng ghép nối. Lấy mã mới ở màn hình “Ghép nối bằng mã” rồi thử lại; giữ Termux dạng cửa sổ nổi/chia đôi.
 - **Kết nối lại thất bại sau khởi động lại:** cổng kết nối đã đổi. Chạy mục 4 (tự tìm qua mDNS); nếu vẫn không được, ghép nối lại ở mục 3. Kiểm tra Wi-Fi còn bật và Gỡ lỗi không dây còn bật.
-- **Không thấy thư mục package:** app chưa cài, chưa chạy lần nào, hoặc sai tên package. Mở app đó một lần rồi kiểm tra lại ở mục 2.
+- **Không thấy thư mục của app:** app chưa cài, chưa chạy lần nào, hoặc sai tên package/nhánh `data`/`obb`/`media`. Mở app đó một lần rồi kiểm tra lại ở mục 2.
 - **Android chặn đọc trực tiếp:** bình thường từ Android 11. Dùng ADB không dây (mục 3).
 - **Chưa cài adb:** chạy `pkg install android-tools`.
 - **Không ghi được Download:** chạy `termux-setup-storage` và cấp quyền bộ nhớ cho Termux.
@@ -222,14 +257,14 @@ rm -rf ~/.config/adata ~/.local/share/adata ~/.cache/adata
 bash tests/run_tests.sh
 ```
 
-Bộ test tự tạo thư mục `Android/data` + `Download` giả lập và một `adb` stub (pair/connect/mdns/devices/get-state/shell/pull/push) trong thư mục tạm, kiểm tra cả backend trực tiếp lẫn ADB, thư mục con lồng sâu, tên tiếng Việt, file trùng, chặn `..`, chặn xóa gốc package, watch, menu và `install.sh`. Đây là test giả lập trên máy tính, **chưa thay thế test trên điện thoại thật**.
+Bộ test tự tạo thư mục `Android` gồm `data`/`obb`/`media`/thư mục tùy chỉnh + `Download` giả lập và một `adb` stub (pair/connect/mdns/devices/get-state/shell/pull/push) trong thư mục tạm, kiểm tra cả backend trực tiếp lẫn ADB, thư mục con lồng sâu, tên tiếng Việt, file trùng, chặn `..`, chặn xóa/đổi tên/sao lưu/khôi phục thư mục hệ thống, watch, menu và `install.sh`. Đây là test giả lập trên máy tính, **chưa thay thế test trên điện thoại thật**.
 
 Checklist test trên điện thoại thật, theo thứ tự:
 
 1. `adata --version` đúng phiên bản đã cài; `grep APP_VERSION ~/.local/bin/adata` khớp.
-2. Mục 2 chẩn đoán: Android, storage, adb, trạng thái kết nối, thư mục package.
+2. Mục 2 chẩn đoán: Android, storage, adb, trạng thái kết nối, thư mục làm việc.
 3. Mục 3 ghép nối ADB không dây bằng mã 6 số, kết nối thành công.
-4. Mục 5 liệt kê thư mục của một package thật.
+4. Mục 5 liệt kê gốc `Android`, rồi đi vào `data`, `obb`, `media` và một thư mục app thật.
 5. Copy thử một file nhỏ ra thư mục con, ví dụ `Download/Game/Save/`, đối chiếu dung lượng/SHA-256 trong thông báo.
-6. Đẩy thử một file nhỏ từ thư mục con đó vào package, kiểm tra lại bằng mục 5.
+6. Đẩy thử một file nhỏ từ thư mục con đó vào thư mục app đã chọn, kiểm tra lại bằng mục 5.
 7. Sao lưu vào một thư mục con tùy chọn và xem `backup-info.txt`.

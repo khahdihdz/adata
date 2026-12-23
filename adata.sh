@@ -1,13 +1,23 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# adata - Làm việc với Android/data/<package> trong Termux, KHÔNG dùng Shizuku/rish/root/máy tính.
+# adata - Làm việc với thư mục Android trong Termux, KHÔNG dùng Shizuku/rish/root/máy tính.
 # Backend: (1) truy cập trực tiếp nếu đọc thử thật được, (2) ADB không dây trên chính điện thoại,
 # (3) báo lỗi rõ ràng + hướng dẫn dùng app Files thủ công. Không giả lập quyền shell.
-APP_VERSION="1.4.2"
+APP_VERSION="1.5.0"
 APP_NAME="adata"
 
 # --- Đường dẫn / cấu hình (env override chỉ để test; mặc định đúng Android/Termux) ---
 DOWNLOAD_ROOT="${ADATA_DOWNLOAD_ROOT:-$HOME/storage/downloads}"
-ANDROID_DATA_ROOT="${ADATA_ANDROID_DATA_ROOT:-/sdcard/Android/data}"
+ANDROID_ROOT="${ADATA_ANDROID_ROOT:-}"
+# Tương thích biến môi trường cũ: ADATA_ANDROID_DATA_ROOT trỏ tới .../Android/data,
+# còn bản mới lấy thư mục cha .../Android làm gốc làm việc.
+if [ -z "$ANDROID_ROOT" ] && [ -n "${ADATA_ANDROID_DATA_ROOT:-}" ]; then
+  case "$ADATA_ANDROID_DATA_ROOT" in
+    */data) ANDROID_ROOT="${ADATA_ANDROID_DATA_ROOT%/data}" ;;
+    *) ANDROID_ROOT="$(dirname "$ADATA_ANDROID_DATA_ROOT")" ;;
+  esac
+fi
+[ -n "$ANDROID_ROOT" ] || ANDROID_ROOT="/sdcard/Android"
+ANDROID_ROOT="${ANDROID_ROOT%/}"
 BACKEND_MODE="${ADATA_BACKEND:-auto}"          # auto | direct | adb
 ADB_BIN="${ADATA_ADB_BIN:-adb}"
 STABLE_WAIT="${ADATA_STABLE_WAIT:-1}"
@@ -15,12 +25,13 @@ CONFIG_DIR="$HOME/.config/adata"
 DATA_DIR="$HOME/.local/share/adata"
 CACHE_DIR="$HOME/.cache/adata"
 CONFIG_FILE="$CONFIG_DIR/config"
-PACKAGES_FILE="$CONFIG_DIR/packages"
+PACKAGES_FILE="$CONFIG_DIR/packages"  # danh sách package cũ, chỉ để chuyển thành data/<package>
+TARGETS_FILE="$CONFIG_DIR/targets"
 ADB_ADDR_FILE="$CONFIG_DIR/adb_address"
 HISTORY_FILE="$DATA_DIR/history.tsv"
 LOG_FILE="$CACHE_DIR/adata.log"
 BACKEND=""            # direct | adb (sau khi ensure_backend)
-CURRENT_PACKAGE=""
+CURRENT_TARGET=""  # rỗng = gốc Android; ví dụ data/com.example.app, obb/com.example.app
 WATCH_INTERVAL_CFG="5"
 ASSUME_YES=0
 CONFLICT_MODE=""      # overwrite | rename | skip
@@ -52,7 +63,7 @@ screen_header() { # screen_header "Tiêu đề màn hình hiện tại"
   clear_screen
   print_logo
   say "=== adata $APP_VERSION | $1 ==="
-  if [ -n "$CURRENT_PACKAGE" ]; then say "Package: $CURRENT_PACKAGE"; fi
+  say "Thư mục làm việc: $(android_display "$CURRENT_TARGET")"
   say ""
 }
 
@@ -66,15 +77,15 @@ pause_after_action() {
 
 menu_title() { # menu_title <số mục>
   case "$1" in
-    1) printf 'Chọn / đổi package' ;;
+    1) printf 'Chọn thư mục làm việc trong Android' ;;
     2) printf 'Kiểm tra trạng thái và chẩn đoán quyền truy cập' ;;
     3) printf 'Thiết lập ADB không dây (ghép nối + kết nối)' ;;
     4) printf 'Kết nối lại ADB không dây' ;;
     5) printf 'Liệt kê thư mục và file' ;;
     6) printf 'Tìm file theo tên hoặc đuôi file' ;;
     7) printf 'Copy file/thư mục ra thư mục con của Download' ;;
-    8) printf 'Đẩy file/thư mục từ thư mục con của Download vào Android/data' ;;
-    9) printf 'Sao lưu toàn bộ thư mục package' ;;
+    8) printf 'Đẩy file/thư mục từ thư mục con của Download vào Android' ;;
+    9) printf 'Sao lưu toàn bộ thư mục làm việc' ;;
     10) printf 'Khôi phục từ bản sao lưu' ;;
     11) printf 'Theo dõi thư mục, tự copy file mới ra Download' ;;
     12) printf 'Đổi tên / di chuyển / xóa' ;;
@@ -105,10 +116,10 @@ print_logo() {
  ██   ██ ██████  ██   ██    ██    ██   ██
 LOGO
     printf '%s' "$c_off"
-    say "  Android/data trong Termux"
+    say "  Android trong Termux"
   else
     say "${c_on}=== ADATA ===${c_off}"
-    say "Android/data trong Termux"
+    say "Android trong Termux"
   fi
 }
 
@@ -147,12 +158,12 @@ ensure_dirs() {
 
 sanitize_field() { printf '%s' "$1" | tr '\t\r\n' '   '; }
 
-log_op() { # log_op action package detail result
+log_op() { # log_op action target detail result
   ensure_dirs || return 0
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(now_iso)" "$(sanitize_field "$1")" \
     "$(sanitize_field "$2")" "${BACKEND:-none}" "$(sanitize_field "$3")" \
     "$(sanitize_field "$4")" >> "$HISTORY_FILE" 2>/dev/null || true
-  printf '%s [%s] pkg=%s backend=%s %s -> %s\n' "$(now_iso)" "$1" "$2" \
+  printf '%s [%s] target=%s backend=%s %s -> %s\n' "$(now_iso)" "$1" "$2" \
     "${BACKEND:-none}" "$3" "$4" >> "$LOG_FILE" 2>/dev/null || true
 }
 
@@ -199,26 +210,25 @@ config_unset() { # config_unset key
 
 load_config() {
   ensure_dirs || true
-  CURRENT_PACKAGE="$(config_get current_package)"
+  CURRENT_TARGET="$(resolve_target_input "$(config_get current_target)" 2>/dev/null || printf '')"
   local wi=""
   wi="$(config_get watch_interval)"
   [ -n "$wi" ] && WATCH_INTERVAL_CFG="$wi"
 }
 
-save_package_recent() {
-  local pkg="$1" tmp="" line="" count=0
+save_target_recent() {
+  local target="$1" tmp="" line="" count=0
   ensure_dirs || return 0
-  tmp="$CACHE_DIR/packages.tmp.$$"
-  printf '%s\n' "$pkg" > "$tmp"
-  if [ -f "$PACKAGES_FILE" ]; then
+  tmp="$CACHE_DIR/targets.tmp.$$"
+  printf '%s\n' "$target" > "$tmp"
+  if [ -f "$TARGETS_FILE" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
-      [ -z "$line" ] && continue
-      [ "$line" = "$pkg" ] && continue
+      [ "$line" = "$target" ] && continue
       count=$((count+1)); [ "$count" -gt 19 ] && break
       printf '%s\n' "$line" >> "$tmp"
-    done < "$PACKAGES_FILE"
+    done < "$TARGETS_FILE"
   fi
-  mv "$tmp" "$PACKAGES_FILE" 2>/dev/null || true
+  mv "$tmp" "$TARGETS_FILE" 2>/dev/null || true
 }
 
 recent_file_for() { printf '%s/recent_%s' "$CONFIG_DIR" "$1"; }
@@ -247,7 +257,7 @@ get_recent_folder() { # purpose -> dòng đầu (có thể rỗng = gốc Downlo
 
 # --- Thiết lập thư mục tùy chỉnh (thư mục con của Download cho từng thao tác) ---
 # purpose: pull | push | backup | restore | watch | trash | log
-# Giá trị lưu trong config folder_<purpose>, hỗ trợ {package} thay bằng package hiện tại.
+# Giá trị lưu trong config folder_<purpose>, hỗ trợ {android}, {target}, {package}.
 # "." nghĩa là gốc Download. Chưa thiết lập thì dùng thư mục gần nhất/mặc định.
 folder_label() {
   case "$1" in
@@ -262,11 +272,11 @@ folder_label() {
   esac
 }
 
-folder_default_template() { # purpose -> mẫu mặc định (có thể chứa {package})
+folder_default_template() { # purpose -> mẫu mặc định (có thể chứa {android}/{target}/{package})
   case "$1" in
     push) printf '.' ;;
-    log) printf 'AndroidData/logs' ;;
-    *) printf 'AndroidData/{package}' ;;
+    log) printf 'Android/logs' ;;
+    *) printf '{android}' ;;
   esac
 }
 
@@ -283,7 +293,7 @@ set_custom_folder() { # purpose rel-template (rỗng hoặc . = gốc Download)
   valid_folder_purpose "$purpose" || return 1
   [ -z "$rel" ] && rel="."
   config_set "folder_$purpose" "$rel" || return 1
-  local resolved="${rel//\{package\}/$CURRENT_PACKAGE}"
+  local resolved="$(expand_folder_template "$rel" "$CURRENT_TARGET")"
   [ "$resolved" = "." ] && resolved=""
   save_recent_folder "$purpose" "$resolved"
 }
@@ -301,8 +311,8 @@ reset_custom_folder() { # purpose (rỗng = tất cả)
 }
 
 # Thư mục sẽ dùng cho một thao tác: tùy chỉnh -> gần nhất -> mặc định.
-custom_folder_for() { # purpose [package]
-  local purpose="$1" pkg="${2:-$CURRENT_PACKAGE}" tpl=""
+custom_folder_for() { # purpose [target]
+  local purpose="$1" target="${2-$CURRENT_TARGET}" tpl=""
   tpl="$(get_custom_folder_template "$purpose")"
   if [ -z "$tpl" ]; then
     case "$purpose" in
@@ -312,7 +322,7 @@ custom_folder_for() { # purpose [package]
     esac
   fi
   [ -z "$tpl" ] && tpl="$(folder_default_template "$purpose")"
-  tpl="${tpl//\{package\}/$pkg}"
+  tpl="$(expand_folder_template "$tpl" "$target")"
   [ "$tpl" = "." ] && tpl=""
   printf '%s' "$tpl"
 }
@@ -321,7 +331,7 @@ show_custom_folders() {
   local purpose="" tpl="" resolved=""
   for purpose in pull push backup restore watch trash log; do
     tpl="$(get_custom_folder_template "$purpose")"
-    resolved="$(custom_folder_for "$purpose" "$CURRENT_PACKAGE")"
+    resolved="$(custom_folder_for "$purpose" "$CURRENT_TARGET")"
     if [ -n "$tpl" ]; then
       say "  $(folder_label "$purpose"): $(download_display "$resolved") [tùy chỉnh: $tpl]"
     else
@@ -337,16 +347,16 @@ cmd_config() { # [show] | set <purpose> <thư-mục-con> | reset [purpose]
       say "Thiết lập thư mục tùy chỉnh (thư mục con của Download):"
       show_custom_folders
       say "Đổi bằng: adata config set <pull|push|backup|restore|watch|trash|log> <thư-mục-con>"
-      say "Ví dụ: adata config set pull Game/Save/{package}"
+      say "Ví dụ: adata config set pull Game/Save/{package}  ({android}=Android/<thư-mục-làm-việc>, {target}=đường dẫn trong Android)"
       say "Đặt lại mặc định: adata config reset [purpose]"
       ;;
     set)
       local purpose="${2:-}" rel_in="${3:-}" rel=""
       valid_folder_purpose "$purpose" || { err "Purpose không hợp lệ: '$purpose' (pull|push|backup|restore|watch|trash|log)."; return 1; }
-      [ -n "$rel_in" ] || { err "Cách dùng: adata config set $purpose <thư-mục-con-của-Download> (dùng . cho gốc Download, {package} cho tên package)."; return 1; }
+      [ -n "$rel_in" ] || { err "Cách dùng: adata config set $purpose <thư-mục-con-của-Download> (dùng . cho gốc Download; {android}, {target}, {package} là các biến thay thế)."; return 1; }
       rel="$(normalize_rel "$rel_in")" || { err "Thư mục tùy chỉnh không hợp lệ: '$rel_in' (đường dẫn tương đối so với Download, không dùng ..)."; return 1; }
       set_custom_folder "$purpose" "$rel" || { err "Không lưu được thiết lập thư mục."; return 1; }
-      say "Đã lưu thư mục $(folder_label "$purpose"): $(download_display "$(custom_folder_for "$purpose" "$CURRENT_PACKAGE")")"
+      say "Đã lưu thư mục $(folder_label "$purpose"): $(download_display "$(custom_folder_for "$purpose" "$CURRENT_TARGET")")"
       log_op config "" "folder_$purpose=$rel" ok
       ;;
     reset)
@@ -366,14 +376,14 @@ cmd_config() { # [show] | set <purpose> <thư-mục-con> | reset [purpose]
 menu_set_custom_folder() { # purpose
   local purpose="$1" mode="" rel_in="" rel=""
   screen_header "Thiết lập thư mục: $(folder_label "$purpose")"
-  say "Thư mục $(folder_label "$purpose") hiện tại: $(download_display "$(custom_folder_for "$purpose" "$CURRENT_PACKAGE")")"
+  say "Thư mục $(folder_label "$purpose") hiện tại: $(download_display "$(custom_folder_for "$purpose" "$CURRENT_TARGET")")"
   say "1. Chọn bằng bộ chọn thư mục con của Download"
-  say "2. Nhập đường dẫn tùy chỉnh trực tiếp (nhiều cấp, hỗ trợ {package}, . = gốc Download)"
+  say "2. Nhập đường dẫn tùy chỉnh trực tiếp (nhiều cấp, hỗ trợ {android}/{target}/{package}, . = gốc Download)"
   say "0. Hủy"
   prompt_line "Chọn cách thiết lập" mode "0"
   case "$mode" in
     1)
-      if choose_download_subfolder "$purpose" "$(custom_folder_for "$purpose" "$CURRENT_PACKAGE")"; then
+      if choose_download_subfolder "$purpose" "$(custom_folder_for "$purpose" "$CURRENT_TARGET")"; then
         set_custom_folder "$purpose" "$PICKED_REL" && \
           say "Đã lưu thư mục $(folder_label "$purpose"): $(download_display "$PICKED_REL")"
       else
@@ -383,26 +393,81 @@ menu_set_custom_folder() { # purpose
       prompt_line "Đường dẫn tương đối so với Download (ví dụ Game/Save/{package})" rel_in ""
       rel="$(normalize_rel "$rel_in")" || { warn "Đường dẫn không hợp lệ: '$rel_in' (không dùng .., không dùng đường dẫn tuyệt đối). Giữ nguyên thiết lập cũ."; return 1; }
       set_custom_folder "$purpose" "$rel" && \
-        say "Đã lưu thư mục $(folder_label "$purpose"): $(download_display "$(custom_folder_for "$purpose" "$CURRENT_PACKAGE")") [mẫu: ${rel:-.}]"
+        say "Đã lưu thư mục $(folder_label "$purpose"): $(download_display "$(custom_folder_for "$purpose" "$CURRENT_TARGET")") [mẫu: ${rel:-.}]"
       ;;
     0|'') say "Đã hủy, giữ nguyên thiết lập cũ." ;;
     *) warn "Lựa chọn không hợp lệ." ;;
   esac
 }
 
-# --- Validate ---
+# --- Validate + thư mục làm việc trong Android ---
+# Target là đường dẫn tương đối so với /sdcard/Android; rỗng nghĩa là chính Android.
+# Ví dụ: "" (Android), data/com.example.app, obb/com.example.app,
+# media/com.example.app hoặc bất kỳ thư mục con nào khác của Android.
 valid_package() {
   local pkg="$1"
   case "$pkg" in ''|*/*|*\\*|*' '*|*..*|.*|*.) return 1 ;; esac
   printf '%s' "$pkg" | grep -Eq '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$'
 }
 
-require_package() {
-  local pkg="$1"
-  if ! valid_package "$pkg"; then
-    err "Package không hợp lệ: '$pkg'. Ví dụ đúng: com.example.app (chỉ chữ, số, dấu chấm, gạch dưới; không chứa /, .., khoảng trắng)."
-    return 1
+android_display() { # [target] [rel] -> Android[/target][/rel]
+  local target="${1:-}" rel="${2:-}" out="Android"
+  [ -n "$target" ] && out="$out/$target"
+  [ -n "$rel" ] && out="$out/$rel"
+  printf '%s' "$out"
+}
+
+target_arg() {
+  # ./-ten-thu-muc tránh bị parse_opts hiểu là cờ CLI; resolve_target_input bỏ ./.
+  case "$CURRENT_TARGET" in
+    '') printf '.' ;;
+    -*) printf './%s' "$CURRENT_TARGET" ;;
+    *) printf '%s' "$CURRENT_TARGET" ;;
+  esac
+}
+
+join_rel() { # a b -> a/b, bỏ qua phần rỗng
+  if [ -z "$1" ]; then printf '%s' "$2"
+  elif [ -z "$2" ]; then printf '%s' "$1"
+  else printf '%s/%s' "$1" "$2"; fi
+}
+
+target_package() { # target -> package nếu target là data|obb|media/<package>[/...]
+  local target="$1" rest="" first=""
+  case "$target" in
+    data/*|obb/*|media/*) rest="${target#*/}" ;;
+    *) printf ''; return 0 ;;
+  esac
+  first="${rest%%/*}"
+  if valid_package "$first"; then printf '%s' "$first"; else printf ''; fi
+}
+
+replace_literal() { # chuỗi cần-thay thay-bằng
+  local rest="$1" needle="$2" repl="$3" out=""
+  while true; do
+    case "$rest" in
+      *"$needle"*)
+        out="$out${rest%%"$needle"*}$repl"
+        rest="${rest#*"$needle"}" ;;
+      *) break ;;
+    esac
+  done
+  printf '%s%s' "$out" "$rest"
+}
+
+expand_folder_template() { # template target -> thư mục con của Download
+  local tpl="$1" target="${2:-}" package="" target_value=""
+  package="$(target_package "$target")"
+  if [ -z "$package" ]; then
+    if [ -n "$target" ]; then package="$(basename "$target")"; else package="Android"; fi
   fi
+  target_value="${target:-Android}"
+  tpl="$(replace_literal "$tpl" '{android}' "$(android_display "$target")")"
+  tpl="$(replace_literal "$tpl" '{target}' "$target_value")"
+  tpl="$(replace_literal "$tpl" '{package}' "$package")"
+  while [ -n "$tpl" ] && [ "${tpl%/}" != "$tpl" ]; do tpl="${tpl%/}"; done
+  [ "$tpl" = "." ] && tpl=""
+  printf '%s' "$tpl"
 }
 
 # Chuẩn hóa đường dẫn tương đối: bỏ ./ đầu, / cuối; "." hoặc rỗng -> rỗng (gốc).
@@ -420,8 +485,43 @@ normalize_rel() { # in ra kết quả, mã thoát !=0 nếu không hợp lệ
   case "/$p/" in
     */../*) return 1 ;;
     *//*) return 1 ;;
+    */./*) return 1 ;;
   esac
   printf '%s' "$p"
+}
+
+# Nhận mọi cách viết thư mục làm việc và trả về target tương đối so với Android:
+#   . | Android | /sdcard/Android                 -> "" (gốc Android)
+#   data/com.example.app | obb/... | media/...    -> giữ nguyên
+#   Android/data/com.example.app                  -> data/com.example.app
+#   /sdcard/Android/obb/com.example.app           -> obb/com.example.app
+#   com.example.app                               -> data/com.example.app (tương thích bản cũ)
+#   ThuMucKhac/Con                                -> ThuMucKhac/Con
+resolve_target_input() { # input -> target, mã thoát !=0 nếu ngoài Android/không hợp lệ
+  local input="$1" rel=""
+  case "$input" in
+    ''|.|Android|Android/|/sdcard/Android|/sdcard/Android/) printf ''; return 0 ;;
+    Android/*) rel="${input#Android/}" ;;
+    /sdcard/Android/*) rel="${input#/sdcard/Android/}" ;;
+    /*) return 1 ;;
+    *)
+      if valid_package "$input"; then printf 'data/%s' "$input"; return 0; fi
+      rel="$input" ;;
+  esac
+  normalize_rel "$rel"
+}
+
+parse_target_arg() { # input -> target; in lỗi rõ ràng nếu không hợp lệ
+  local input="$1" target=""
+  target="$(resolve_target_input "$input")" || {
+    err "Thư mục làm việc không hợp lệ: '$input'. Hãy dùng . (Android), data/<package>, obb/<package>, media/<package>, một thư mục con khác của Android, hoặc package trần như com.example.app (hiểu là data/com.example.app). Không dùng .. hoặc đường dẫn tuyệt đối ngoài /sdcard/Android."
+    return 1
+  }
+  printf '%s' "$target"
+}
+
+protected_android_path() { # đường dẫn tương đối so với Android có phải gốc/cấp hệ thống không
+  case "$1" in ''|data|obb|media) return 0 ;; *) return 1 ;; esac
 }
 
 valid_hostport() {
@@ -434,10 +534,12 @@ shq() { # quote cho adb shell (single-quote)
   printf "'%s'" "$s"
 }
 
-pkg_root() { printf '%s/%s' "$ANDROID_DATA_ROOT" "$1"; }
+target_root() { # target -> đường dẫn thật của thư mục làm việc
+  if [ -z "$1" ]; then printf '%s' "$ANDROID_ROOT"; else printf '%s/%s' "$ANDROID_ROOT" "$1"; fi
+}
 
-remote_path() { # pkg rel
-  if [ -z "$2" ]; then pkg_root "$1"; else printf '%s/%s/%s' "$ANDROID_DATA_ROOT" "$1" "$2"; fi
+remote_path() { # target rel
+  if [ -z "$2" ]; then target_root "$1"; else printf '%s/%s' "$(target_root "$1")" "$2"; fi
 }
 
 download_display() { # rel -> các dạng đường dẫn dễ hiểu
@@ -719,7 +821,7 @@ cmd_adb_connect() {
     say "Thử kết nối lại tới địa chỉ đã lưu: $addr"
     if adb_try_connect "$addr"; then
       say "Kết nối ADB thành công: $addr"
-      log_op "adb-connect" "${CURRENT_PACKAGE:-}" "$addr" "ok"
+      log_op "adb-connect" "$(android_display "$CURRENT_TARGET")" "$addr" "ok"
       return 0
     fi
     warn "Địa chỉ đã lưu không kết nối được (cổng kết nối thường đổi sau khi khởi động lại hoặc tắt/bật Gỡ lỗi không dây)."
@@ -731,13 +833,13 @@ cmd_adb_connect() {
     if adb_try_connect "$addr"; then
       save_adb_address "$addr" || warn "Kết nối được nhưng không lưu được địa chỉ."
       say "Kết nối ADB thành công: $addr (đã lưu địa chỉ kết nối, không lưu mã ghép nối)."
-      log_op "adb-connect" "${CURRENT_PACKAGE:-}" "$addr" "ok-mdns"
+      log_op "adb-connect" "$(android_display "$CURRENT_TARGET")" "$addr" "ok-mdns"
       return 0
     fi
   fi
   err "Chưa kết nối được ADB không dây."
   say "Cách khắc phục: bật Wi-Fi (cùng mạng), bật Tùy chọn nhà phát triển > Gỡ lỗi không dây, rồi chạy mục 3 (Thiết lập ADB không dây) để ghép nối lại. Cổng ghép nối và cổng kết nối là hai cổng khác nhau."
-  log_op "adb-connect" "${CURRENT_PACKAGE:-}" "${addr:-}" "fail"
+  log_op "adb-connect" "$(android_display "$CURRENT_TARGET")" "${addr:-}" "fail"
   return 1
 }
 
@@ -772,7 +874,7 @@ cmd_adb_setup() {
   if [ "$pair_rc" -ne 0 ]; then
     err "Ghép nối thất bại."
     say "Cách khắc phục: kiểm tra mã còn hạn không (mã đổi rất nhanh), địa chỉ phải là IP:cổng ở màn hình 'Ghép nối bằng mã' (khác cổng kết nối ở màn hình chính Gỡ lỗi không dây), điện thoại đang nối Wi-Fi. Hãy lấy mã mới rồi thử lại."
-    log_op "adb-setup" "${CURRENT_PACKAGE:-}" "pair $pair_addr" "fail"
+    log_op "adb-setup" "$(android_display "$CURRENT_TARGET")" "pair $pair_addr" "fail"
     return 1
   fi
   say "Ghép nối thành công. Đang tìm địa chỉ kết nối qua mDNS..."
@@ -790,7 +892,7 @@ cmd_adb_setup() {
   if ! adb_try_connect "$connect_addr"; then
     err "Đã ghép nối nhưng chưa kết nối được tới $connect_addr."
     say "Cách khắc phục: kiểm tra lại IP:cổng kết nối ở màn hình Gỡ lỗi không dây, Wi-Fi còn bật không, rồi chạy mục 4 (Kết nối lại). Nếu cổng đã đổi, nhập cổng mới."
-    log_op "adb-setup" "${CURRENT_PACKAGE:-}" "connect $connect_addr" "fail"
+    log_op "adb-setup" "$(android_display "$CURRENT_TARGET")" "connect $connect_addr" "fail"
     return 1
   fi
   if save_adb_address "$connect_addr"; then
@@ -806,46 +908,73 @@ cmd_adb_setup() {
   else
     warn "ADB báo đã kết nối nhưng lệnh đọc thử chưa trả về như mong đợi."
   fi
-  log_op "adb-setup" "${CURRENT_PACKAGE:-}" "connect $connect_addr" "ok"
+  log_op "adb-setup" "$(android_display "$CURRENT_TARGET")" "connect $connect_addr" "ok"
   return 0
 }
 
-# --- Backend + thao tác phía Android/data ---
-# Trạng thái thư mục package qua trực tiếp: ok | blocked | missing | unknown
-direct_pkg_state() {
+# --- Backend + thao tác phía Android ---
+# Trạng thái thư mục làm việc qua trực tiếp: ok | blocked | unknown
+direct_target_state() {
   local root=""
-  root="$(pkg_root "$1")"
+  root="$(target_root "$1")"
   if ls "$root" >/dev/null 2>&1; then printf 'ok'; return 0; fi
   if [ -e "$root" ]; then printf 'blocked'; return 0; fi
   printf 'unknown'
 }
 
-adb_pkg_exists() {
+# Khi target chưa tồn tại (push/restore tạo mới), trực tiếp chỉ dùng được nếu
+# một thư mục cha trong Android liệt kê được; ghi thật vẫn được kiểm chứng khi chạy.
+direct_parent_state() {
+  local target="$1" parent=""
+  parent="$target"
+  while [ -n "$parent" ]; do
+    case "$parent" in */*) parent="${parent%/*}" ;; *) parent="" ;; esac
+    if ls "$(target_root "$parent")" >/dev/null 2>&1; then printf 'ok'; return 0; fi
+  done
+  printf 'unknown'
+}
+
+adb_target_exists() {
   local root=""
-  root="$(pkg_root "$1")"
+  root="$(target_root "$1")"
   "$ADB_BIN" shell "test -d $(shq "$root")" >/dev/null 2>&1
 }
 
-# ensure_backend pkg -> đặt BACKEND, 0 nếu dùng được
+target_needs_adb_preference() { # gốc Android và data/obb/media thường bị scoped storage chặn từng phần
+  case "$1" in ''|data|data/*|obb|obb/*|media|media/*) return 0 ;; *) return 1 ;; esac
+}
+
+target_missing_hint() { # target
+  case "$1" in
+    data/*|obb/*|media/*)
+      say "Gợi ý: nếu đây là thư mục của app, app có thể chưa cài, chưa chạy lần nào, hoặc tên package sai. Mở app đó một lần rồi kiểm tra lại; push/restore vẫn có thể tạo thư mục đích nếu backend ghi được." ;;
+    *)
+      say "Gợi ý: kiểm tra lại đường dẫn trong Android; push/restore vẫn có thể tạo thư mục đích nếu backend ghi được." ;;
+  esac
+}
+
+# ensure_backend target [require_exists=1] -> đặt BACKEND, 0 nếu dùng được.
+# require_exists=0 dùng cho push/restore: thư mục đích chưa có thì sẽ tạo khi ghi.
 ensure_backend() {
-  local pkg="$1" state=""
+  local target="$1" require_exists="${2:-1}" state=""
   BACKEND=""
-  require_package "$pkg" || return 1
   case "$BACKEND_MODE" in
     direct)
-      state="$(direct_pkg_state "$pkg")"
+      state="$(direct_target_state "$target")"
       if [ "$state" = "ok" ]; then BACKEND="direct"; return 0; fi
+      if [ "$require_exists" = "0" ] && [ "$(direct_parent_state "$target")" = "ok" ]; then
+        BACKEND="direct"; return 0
+      fi
       if [ "$state" = "blocked" ]; then
-        err "Thư mục $(pkg_root "$pkg") tồn tại nhưng Android chặn Termux đọc trực tiếp (scoped storage)."
+        err "Thư mục $(target_root "$target") tồn tại nhưng Android chặn Termux đọc trực tiếp (scoped storage)."
       else
-        err "Không đọc trực tiếp được $(pkg_root "$pkg"): thư mục không tồn tại hoặc Android đang chặn quyền."
+        err "Không đọc trực tiếp được $(target_root "$target"): thư mục không tồn tại hoặc Android đang chặn quyền."
       fi
       say "Hãy dùng ADB không dây (mục 3) hoặc mở app Files của hệ thống để copy thủ công."
       return 1 ;;
     adb)
       ensure_adb_installed || return 1
       if ! adb_connected; then
-        # Thử kết nối lại bằng địa chỉ đã lưu / mDNS trước khi bỏ cuộc.
         cmd_adb_connect >/dev/null 2>&1 || true
       fi
       if ! adb_connected; then
@@ -853,26 +982,38 @@ ensure_backend() {
         say "Nếu không dùng được ADB, hãy mở app Files của hệ thống để copy thủ công."
         return 1
       fi
-      if adb_pkg_exists "$pkg"; then BACKEND="adb"; return 0; fi
-      err "Qua ADB cũng không thấy thư mục $(pkg_root "$pkg"). Package có thể chưa được cài, chưa chạy lần nào, hoặc tên package sai."
+      if adb_target_exists "$target" || [ "$require_exists" = "0" ]; then BACKEND="adb"; return 0; fi
+      err "Qua ADB cũng không thấy thư mục $(target_root "$target")."
+      target_missing_hint "$target"
       return 1 ;;
     auto)
-      state="$(direct_pkg_state "$pkg")"
+      state="$(direct_target_state "$target")"
+      # Đã kết nối ADB thì ưu tiên ADB cho Android/data/obb/media: Termux có thể
+      # liệt kê được gốc Android nhưng vẫn bị chặn khi đi sâu vào data/obb.
+      # Cũng ưu tiên ADB khi cần tạo thư mục đích chưa tồn tại, vì liệt kê được
+      # thư mục cha trực tiếp không bảo đảm ghi được do scoped storage.
+      if { target_needs_adb_preference "$target" || { [ "$require_exists" = "0" ] && [ "$state" != "ok" ]; }; } && adb_available && adb_connected; then
+        if adb_target_exists "$target" || [ "$require_exists" = "0" ]; then BACKEND="adb"; return 0; fi
+      fi
       if [ "$state" = "ok" ]; then BACKEND="direct"; return 0; fi
+      if [ "$require_exists" = "0" ] && [ "$(direct_parent_state "$target")" = "ok" ]; then
+        BACKEND="direct"; return 0
+      fi
       if adb_available; then
         if ! adb_connected; then cmd_adb_connect >/dev/null 2>&1 || true; fi
         if adb_connected; then
-          if adb_pkg_exists "$pkg"; then BACKEND="adb"; return 0; fi
-          err "Không thấy thư mục $(pkg_root "$pkg") qua ADB. Package có thể chưa cài/chưa chạy lần nào hoặc tên package sai."
+          if adb_target_exists "$target" || [ "$require_exists" = "0" ]; then BACKEND="adb"; return 0; fi
+          err "Không thấy thư mục $(target_root "$target") qua ADB."
+          target_missing_hint "$target"
           return 1
         fi
       fi
       if [ "$state" = "blocked" ]; then
-        err "Thư mục $(pkg_root "$pkg") tồn tại nhưng Android chặn Termux đọc trực tiếp, và ADB không dây chưa kết nối."
+        err "Thư mục $(target_root "$target") tồn tại nhưng Android chặn Termux đọc trực tiếp, và ADB không dây chưa kết nối."
       else
-        err "Chưa truy cập được $(pkg_root "$pkg"): thư mục không tồn tại hoặc Android đang chặn quyền, và ADB không dây chưa kết nối."
+        err "Chưa truy cập được $(target_root "$target"): thư mục không tồn tại hoặc Android đang chặn quyền, và ADB không dây chưa kết nối."
       fi
-      say "Bước tiếp theo: chạy mục 3 để thiết lập ADB không dây trên điện thoại (không cần Shizuku/root/máy tính), hoặc mở app Files của hệ thống để copy thủ công."
+      say "Bước tiếp theo: chạy mục 3 để thiết lập ADB không dây trên điện thoại, hoặc mở app Files của hệ thống để copy thủ công."
       return 1 ;;
     *)
       err "ADATA_BACKEND không hợp lệ: $BACKEND_MODE (chỉ auto|direct|adb)."
@@ -888,7 +1029,7 @@ backend_label() {
   esac
 }
 
-remote_exists() { # pkg rel
+remote_exists() { # target rel
   local p=""
   p="$(remote_path "$1" "$2")"
   if [ "$BACKEND" = "adb" ]; then
@@ -909,7 +1050,7 @@ remote_is_dir() {
 }
 
 # Liệt kê tên mục con (mỗi dòng một tên). Tên chứa ký tự xuống dòng không hỗ trợ.
-remote_list_names() { # pkg rel
+remote_list_names() { # target rel
   local p=""
   p="$(remote_path "$1" "$2")"
   if [ "$BACKEND" = "adb" ]; then
@@ -919,7 +1060,7 @@ remote_list_names() { # pkg rel
   fi
 }
 
-remote_size() { # pkg rel -> byte hoặc rỗng
+remote_size() { # target rel -> byte hoặc rỗng
   local p="" out=""
   p="$(remote_path "$1" "$2")"
   if [ "$BACKEND" = "adb" ]; then
@@ -930,7 +1071,7 @@ remote_size() { # pkg rel -> byte hoặc rỗng
   case "$out" in ''|*[!0-9]*) printf '' ;; *) printf '%s' "$out" ;; esac
 }
 
-remote_mtime() { # pkg rel -> epoch hoặc rỗng
+remote_mtime() { # target rel -> epoch hoặc rỗng
   local p="" out=""
   p="$(remote_path "$1" "$2")"
   if [ "$BACKEND" = "adb" ]; then
@@ -941,7 +1082,7 @@ remote_mtime() { # pkg rel -> epoch hoặc rỗng
   case "$out" in ''|*[!0-9]*) printf '' ;; *) printf '%s' "$out" ;; esac
 }
 
-remote_sha256() { # pkg rel -> hash hoặc rỗng
+remote_sha256() { # target rel -> hash hoặc rỗng
   local p="" out=""
   p="$(remote_path "$1" "$2")"
   if [ "$BACKEND" = "adb" ]; then
@@ -958,11 +1099,11 @@ local_sha256() {
   sha256sum "$1" 2>/dev/null | awk '{print $1}'
 }
 
-# Liệt kê đệ quy: mỗi dòng "d<TAB>rel" hoặc "f<TAB>rel" tương đối so với pkg root,
-# giới hạn độ sâu. rel gốc = "" (toàn bộ package) hoặc thư mục con.
-remote_find_all() { # pkg rel maxdepth
-  local pkg="$1" rel="$2" maxdepth="${3:-32}" p="" line="" r=""
-  p="$(remote_path "$pkg" "$rel")"
+# Liệt kê đệ quy: mỗi dòng "d<TAB>rel" hoặc "f<TAB>rel" tương đối so với thư mục làm việc,
+# giới hạn độ sâu. rel gốc = "" (toàn bộ thư mục làm việc) hoặc thư mục con.
+remote_find_all() { # target rel maxdepth
+  local target="$1" rel="$2" maxdepth="${3:-32}" p="" line="" r=""
+  p="$(remote_path "$target" "$rel")"
   if [ "$BACKEND" = "adb" ]; then
     # find của toybox hỗ trợ -maxdepth; in kèm loại bằng test trong shell xa sẽ chậm,
     # nên lấy danh sách đường dẫn rồi phân loại bằng find -type d riêng.
@@ -971,29 +1112,29 @@ remote_find_all() { # pkg rel maxdepth
     files="$("$ADB_BIN" shell "find $(shq "$p") -maxdepth $maxdepth -type f" 2>/dev/null | tr -d '\r')"
     printf '%s\n' "$dirs" | while IFS= read -r line; do
       [ -z "$line" ] && continue
-      r="${line#"$(pkg_root "$pkg")"/}"
-      [ "$line" = "$(pkg_root "$pkg")" ] && continue
+      r="${line#"$(target_root "$target")"/}"
+      [ "$line" = "$(target_root "$target")" ] && continue
       printf 'd\t%s\n' "$r"
     done
     printf '%s\n' "$files" | while IFS= read -r line; do
       [ -z "$line" ] && continue
-      r="${line#"$(pkg_root "$pkg")"/}"
+      r="${line#"$(target_root "$target")"/}"
       printf 'f\t%s\n' "$r"
     done
   else
     find "$p" -maxdepth "$maxdepth" -type d 2>/dev/null | while IFS= read -r line; do
-      [ "$line" = "$(pkg_root "$pkg")" ] && continue
-      r="${line#"$(pkg_root "$pkg")"/}"
+      [ "$line" = "$(target_root "$target")" ] && continue
+      r="${line#"$(target_root "$target")"/}"
       printf 'd\t%s\n' "$r"
     done
     find "$p" -maxdepth "$maxdepth" -type f 2>/dev/null | while IFS= read -r line; do
-      r="${line#"$(pkg_root "$pkg")"/}"
+      r="${line#"$(target_root "$target")"/}"
       printf 'f\t%s\n' "$r"
     done
   fi
 }
 
-remote_mkdir_p() { # pkg rel
+remote_mkdir_p() { # target rel
   local p=""
   p="$(remote_path "$1" "$2")"
   if [ "$BACKEND" = "adb" ]; then
@@ -1003,7 +1144,7 @@ remote_mkdir_p() { # pkg rel
   fi
 }
 
-remote_mv() { # pkg rel_src rel_dst
+remote_mv() { # target rel_src rel_dst
   local a="" b=""
   a="$(remote_path "$1" "$2")"; b="$(remote_path "$1" "$3")"
   if [ "$BACKEND" = "adb" ]; then
@@ -1013,7 +1154,7 @@ remote_mv() { # pkg rel_src rel_dst
   fi
 }
 
-remote_rm() { # pkg rel (file hoặc thư mục)
+remote_rm() { # target rel (file hoặc thư mục)
   local p=""
   p="$(remote_path "$1" "$2")"
   if [ "$BACKEND" = "adb" ]; then
@@ -1023,12 +1164,12 @@ remote_rm() { # pkg rel (file hoặc thư mục)
   fi
 }
 
-# --- Copy một file từ package ra Download (có .part + đối chiếu) ---
-# pull_one_file pkg rel dest_file conflict_mode -> 0 ok, 2 bỏ qua, 1 lỗi
+# --- Copy một file từ Android ra Download (có .part + đối chiếu) ---
+# pull_one_file target rel dest_file conflict_mode -> 0 ok, 2 bỏ qua, 1 lỗi
 pull_one_file() {
-  local pkg="$1" rel="$2" dest="$3" mode="${4:-$CONFLICT_MODE}"
+  local target="$1" rel="$2" dest="$3" mode="${4:-$CONFLICT_MODE}"
   local src="" size1="" size2="" part="" final_dest="$dest"
-  src="$(remote_path "$pkg" "$rel")"
+  src="$(remote_path "$target" "$rel")"
   if [ -e "$dest" ]; then
     if [ -z "$mode" ]; then
       if is_tty; then
@@ -1056,14 +1197,14 @@ pull_one_file() {
     esac
   fi
   mkdir -p "$(dirname "$final_dest")" || { err "Không tạo được thư mục đích: $(dirname "$final_dest")"; return 1; }
-  size1="$(remote_size "$pkg" "$rel")"
+  size1="$(remote_size "$target" "$rel")"
   if [ -n "$size1" ]; then
     check_download_writable "$(dirname "$final_dest")" "$size1" || return 1
     # Kiểm tra dung lượng ổn định (file có thể đang được app ghi dở)
     case "$STABLE_WAIT" in ''|*[!0-9]*) ;;
       *) if [ "$STABLE_WAIT" -gt 0 ]; then
            sleep "$STABLE_WAIT"
-           size2="$(remote_size "$pkg" "$rel")"
+           size2="$(remote_size "$target" "$rel")"
            if [ -n "$size2" ] && [ "$size2" != "$size1" ]; then
              err "File nguồn đang thay đổi dung lượng ($size1 -> $size2 byte): $rel. Hãy đóng app đích hoặc chờ ghi xong rồi copy lại."
              return 1
@@ -1097,7 +1238,7 @@ pull_one_file() {
   # Đối chiếu SHA-256 khi khả thi
   if [ "$USE_SHA256" = "1" ]; then
     local rh="" lh=""
-    rh="$(remote_sha256 "$pkg" "$rel")"
+    rh="$(remote_sha256 "$target" "$rel")"
     lh="$(local_sha256 "$part")"
     if [ -n "$rh" ] && [ -n "$lh" ]; then
       if [ "$rh" != "$lh" ]; then
@@ -1111,21 +1252,21 @@ pull_one_file() {
     fi
   fi
   mv "$part" "$final_dest" || { err "Không đổi tên được file .part thành $final_dest"; return 1; }
-  say "Đã copy: Android/data/$pkg/$rel -> $final_dest ($(human_size "${local_size:-0}"))"
+  say "Đã copy: $(android_display "$target" "$rel") -> $final_dest ($(human_size "${local_size:-0}"))"
   return 0
 }
 
-# pull_tree pkg rel dest_abs flat -> in số file ok qua biến PULL_OK/PULL_SKIP/PULL_FAIL
+# pull_tree target rel dest_abs flat -> in số file ok qua biến PULL_OK/PULL_SKIP/PULL_FAIL
 PULL_OK=0; PULL_SKIP=0; PULL_FAIL=0; PULL_BYTES=0
 pull_tree() {
-  local pkg="$1" rel="$2" dest_abs="$3" flat="${4:-0}"
+  local target="$1" rel="$2" dest_abs="$3" flat="${4:-0}"
   PULL_OK=0; PULL_SKIP=0; PULL_FAIL=0; PULL_BYTES=0
   local listing="" type="" r="" dest_file="" rc=0 sz=""
-  listing="$(remote_find_all "$pkg" "$rel" 32)"
+  listing="$(remote_find_all "$target" "$rel" 32)"
   if [ -z "$listing" ]; then
     # Thư mục rỗng: vẫn tạo thư mục đích tương ứng
     if [ -n "$rel" ] && [ "$flat" != "1" ]; then mkdir -p "$dest_abs/$rel"; else mkdir -p "$dest_abs"; fi
-    say "Thư mục nguồn rỗng: Android/data/$pkg/$rel (đã tạo thư mục đích)."
+    say "Thư mục nguồn rỗng: $(android_display "$target" "$rel") (đã tạo thư mục đích)."
     return 0
   fi
   while IFS="$(printf '\t')" read -r -u 3 type r; do
@@ -1134,10 +1275,10 @@ pull_tree() {
       if [ "$flat" = "1" ]; then mkdir -p "$dest_abs"; else mkdir -p "$dest_abs/$r"; fi
     else
       if [ "$flat" = "1" ]; then dest_file="$dest_abs/$(basename "$r")"; else dest_file="$dest_abs/$r"; fi
-      pull_one_file "$pkg" "$r" "$dest_file" "$CONFLICT_MODE"
+      pull_one_file "$target" "$r" "$dest_file" "$CONFLICT_MODE"
       rc=$?
       case "$rc" in
-        0) PULL_OK=$((PULL_OK+1)); sz="$(remote_size "$pkg" "$r")"; case "$sz" in ''|*[!0-9]*) ;; *) PULL_BYTES=$((PULL_BYTES+sz)) ;; esac ;;
+        0) PULL_OK=$((PULL_OK+1)); sz="$(remote_size "$target" "$r")"; case "$sz" in ''|*[!0-9]*) ;; *) PULL_BYTES=$((PULL_BYTES+sz)) ;; esac ;;
         2) PULL_SKIP=$((PULL_SKIP+1)) ;;
         *) PULL_FAIL=$((PULL_FAIL+1)) ;;
       esac
@@ -1184,69 +1325,77 @@ POS=()
 
 cmd_pull() {
   parse_opts "$@" || return 1
-  local pkg="${POS[0]:-}" rel_in="${POS[1]:-}" rel=""
-  [ -n "$pkg" ] && [ -n "$rel_in" ] || { err "Cách dùng: adata pull <package> <đường-dẫn-trong-package> [--to <thư-mục-con-của-Download>] [--yes] [--overwrite|--rename|--skip] [--flat]"; return 1; }
-  require_package "$pkg" || return 1
-  rel="$(normalize_rel "$rel_in")" || { err "Đường dẫn trong package không hợp lệ: '$rel_in' (không dùng .., không dùng đường dẫn tuyệt đối)."; return 1; }
+  local target_in="${POS[0]:-}" target="" rel_in="${POS[1]:-}" rel=""
+  [ "${#POS[@]}" -ge 2 ] && [ -n "$rel_in" ] || { err "Cách dùng: adata pull <thư-mục-Android> <đường-dẫn-trong-thư-mục> [--to <thư-mục-con-của-Download>] [--yes] [--overwrite|--rename|--skip] [--flat]"; return 1; }
+  target="$(parse_target_arg "$target_in")" || return 1
+  rel="$(normalize_rel "$rel_in")" || { err "Đường dẫn trong thư mục làm việc không hợp lệ: '$rel_in' (không dùng .., không dùng đường dẫn tuyệt đối)."; return 1; }
   local to_input="$OPT_TO"
-  [ -z "$to_input" ] && to_input="$(custom_folder_for pull "$pkg")"
+  [ -z "$to_input" ] && to_input="$(custom_folder_for pull "$target")"
   resolve_download_dir "$to_input" 1 || return 1
-  ensure_backend "$pkg" || return 1
-  if ! remote_exists "$pkg" "$rel"; then
-    err "Không tồn tại trong package: Android/data/$pkg/$rel"
-    log_op "pull" "$pkg" "$rel -> $DL_REL" "not-found"
+  ensure_backend "$target" || return 1
+  if ! remote_exists "$target" "$rel"; then
+    err "Không tồn tại: $(android_display "$target" "$rel")"
+    log_op "pull" "$(android_display "$target")" "$rel -> $DL_REL" "not-found"
     return 1
   fi
-  say "Nguồn: Android/data/$pkg/$rel (backend: $(backend_label))"
+  say "Nguồn: $(android_display "$target" "$rel") (backend: $(backend_label))"
   say "Đích: $(download_display "$DL_REL")"
+  if remote_is_dir "$target" "$rel" && protected_android_path "$(join_rel "$target" "$rel")"; then
+    warn "Bạn sắp copy toàn bộ $(android_display "$target" "$rel"), dữ liệu có thể rất lớn."
+    confirm "Tiếp tục copy toàn bộ thư mục này?" || { err "Đã hủy (thêm --yes nếu chắc chắn muốn copy toàn bộ)."; return 1; }
+  fi
   local rc=0
-  if remote_is_dir "$pkg" "$rel"; then
+  if remote_is_dir "$target" "$rel"; then
     if [ -z "$rel" ] && [ "$FLAT" != "1" ]; then
-      # Copy toàn bộ package: giữ cấu trúc dưới thư mục đích/<package>
-      mkdir -p "$DL_ABS/$pkg"
-      pull_tree "$pkg" "" "$DL_ABS/$pkg" 0; rc=$?
+      # Copy toàn bộ thư mục làm việc: giữ cấu trúc dưới thư mục đích/<tên-thư-mục>
+      local whole_name="Android"
+      [ -n "$target" ] && whole_name="$(basename "$target")"
+      mkdir -p "$DL_ABS/$whole_name"
+      pull_tree "$target" "" "$DL_ABS/$whole_name" 0; rc=$?
     else
-      pull_tree "$pkg" "$rel" "$DL_ABS" "$FLAT"; rc=$?
+      pull_tree "$target" "$rel" "$DL_ABS" "$FLAT"; rc=$?
     fi
     say "Kết quả copy thư mục: thành công $PULL_OK file, bỏ qua $PULL_SKIP, lỗi $PULL_FAIL."
-    if [ "$rc" -ne 0 ]; then log_op "pull" "$pkg" "$rel -> $DL_REL" "fail"; return 1; fi
+    if [ "$rc" -ne 0 ]; then log_op "pull" "$(android_display "$target")" "$rel -> $DL_REL" "fail"; return 1; fi
   else
-    pull_one_file "$pkg" "$rel" "$DL_ABS/$(basename "$rel")" "$CONFLICT_MODE"
+    pull_one_file "$target" "$rel" "$DL_ABS/$(basename "$rel")" "$CONFLICT_MODE"
     rc=$?
-    if [ "$rc" -eq 1 ]; then log_op "pull" "$pkg" "$rel -> $DL_REL" "fail"; return 1; fi
+    if [ "$rc" -eq 1 ]; then log_op "pull" "$(android_display "$target")" "$rel -> $DL_REL" "fail"; return 1; fi
   fi
   save_recent_folder pull "$DL_REL"
-  log_op "pull" "$pkg" "$rel -> $DL_REL" "ok"
+  log_op "pull" "$(android_display "$target")" "$rel -> $DL_REL" "ok"
   return 0
 }
 
-# Đẩy một file local vào package (backup trước ghi đè, .part phía xa, đối chiếu)
-push_one_file() { # pkg local_file dest_rel no_backup
-  local pkg="$1" local_file="$2" dest_rel="$3" no_backup="${4:-0}"
+# Đẩy một file local vào thư mục làm việc trong Android (backup trước ghi đè, .part phía xa, đối chiếu)
+push_one_file() { # target local_file dest_rel no_backup
+  local target="$1" local_file="$2" dest_rel="$3" no_backup="${4:-0}"
   local dest_path="" part_rel="" local_size="" remote_sz="" rh="" lh=""
-  dest_path="$(remote_path "$pkg" "$dest_rel")"
+  dest_path="$(remote_path "$target" "$dest_rel")"
   local_size="$(stat -c %s "$local_file" 2>/dev/null || wc -c < "$local_file" | awk '{print $1}')"
   # Thư mục cha phía xa
   local parent_rel=""
   case "$dest_rel" in */*) parent_rel="${dest_rel%/*}" ;; *) parent_rel="" ;; esac
   if [ -n "$parent_rel" ]; then
-    remote_mkdir_p "$pkg" "$parent_rel" || { err "Không tạo được thư mục đích trong package: $parent_rel"; return 1; }
+    remote_mkdir_p "$target" "$parent_rel" || { err "Không tạo được thư mục đích trong Android: $(android_display "$target" "$parent_rel")"; return 1; }
+  else
+    remote_mkdir_p "$target" "" || { err "Không tạo được thư mục đích: $(android_display "$target")"; return 1; }
   fi
-  if remote_exists "$pkg" "$dest_rel"; then
-    if remote_is_dir "$pkg" "$dest_rel"; then
-      err "Đích đã tồn tại và là thư mục, không ghi đè bằng file: Android/data/$pkg/$dest_rel"
+  if remote_exists "$target" "$dest_rel"; then
+    if remote_is_dir "$target" "$dest_rel"; then
+      err "Đích đã tồn tại và là thư mục, không ghi đè bằng file: $(android_display "$target" "$dest_rel")"
       return 1
     fi
     if [ "$no_backup" = "1" ]; then
-      warn "Ghi đè không sao lưu theo lựa chọn của bạn: Android/data/$pkg/$dest_rel"
+      warn "Ghi đè không sao lưu theo lựa chọn của bạn: $(android_display "$target" "$dest_rel")"
     else
-      local bak_rel="$(custom_folder_for trash "$pkg")/pre-overwrite-$(now_stamp)"; bak_rel="${bak_rel#/}"
+      local bak_rel="$(custom_folder_for trash "$target")/pre-overwrite-$(now_stamp)"; bak_rel="${bak_rel#/}"
       local saved_yes="$ASSUME_YES"; ASSUME_YES=1
       resolve_download_dir "$bak_rel" 1 >/dev/null || { ASSUME_YES="$saved_yes"; return 1; }
       ASSUME_YES="$saved_yes"
       say "Sao lưu file cũ trước khi ghi đè vào $(download_display "$DL_REL") ..."
       local saved_conflict="$CONFLICT_MODE"; CONFLICT_MODE="rename"
-      pull_one_file "$pkg" "$dest_rel" "$DL_ABS/$(basename "$dest_rel")" "rename" || {
+      pull_one_file "$target" "$dest_rel" "$DL_ABS/$(basename "$dest_rel")" "rename" || {
         CONFLICT_MODE="$saved_conflict"
         err "Sao lưu file cũ thất bại, dừng ghi đè để an toàn."
         return 1
@@ -1256,30 +1405,30 @@ push_one_file() { # pkg local_file dest_rel no_backup
   fi
   part_rel="${dest_rel}.part-adata"
   if [ "$BACKEND" = "adb" ]; then
-    if ! "$ADB_BIN" push "$local_file" "$(remote_path "$pkg" "$part_rel")" >/dev/null 2>&1; then
-      remote_rm "$pkg" "$part_rel" || true
-      err "adb push thất bại: $local_file -> Android/data/$pkg/$dest_rel"
+    if ! "$ADB_BIN" push "$local_file" "$(remote_path "$target" "$part_rel")" >/dev/null 2>&1; then
+      remote_rm "$target" "$part_rel" || true
+      err "adb push thất bại: $local_file -> $(android_display "$target" "$dest_rel")"
       return 1
     fi
   else
-    if ! cp "$local_file" "$(remote_path "$pkg" "$part_rel")" 2>/dev/null; then
-      rm -f "$(remote_path "$pkg" "$part_rel")"
-      err "Copy trực tiếp vào package thất bại: Android/data/$pkg/$dest_rel"
+    if ! cp "$local_file" "$(remote_path "$target" "$part_rel")" 2>/dev/null; then
+      rm -f "$(remote_path "$target" "$part_rel")"
+      err "Copy trực tiếp vào Android thất bại: $(android_display "$target" "$dest_rel")"
       return 1
     fi
   fi
-  remote_sz="$(remote_size "$pkg" "$part_rel")"
+  remote_sz="$(remote_size "$target" "$part_rel")"
   if [ -n "$remote_sz" ] && [ "$remote_sz" != "$local_size" ]; then
-    remote_rm "$pkg" "$part_rel" || true
+    remote_rm "$target" "$part_rel" || true
     err "Dung lượng không khớp sau khi đẩy: nguồn $local_size byte, đích $remote_sz byte. Đã xóa file tạm phía đích."
     return 1
   fi
   if [ "$USE_SHA256" = "1" ]; then
-    rh="$(remote_sha256 "$pkg" "$part_rel")"
+    rh="$(remote_sha256 "$target" "$part_rel")"
     lh="$(local_sha256 "$local_file")"
     if [ -n "$rh" ] && [ -n "$lh" ]; then
       if [ "$rh" != "$lh" ]; then
-        remote_rm "$pkg" "$part_rel" || true
+        remote_rm "$target" "$part_rel" || true
         err "SHA-256 không khớp sau khi đẩy: $dest_rel. Đã xóa file tạm phía đích."
         return 1
       fi
@@ -1288,18 +1437,18 @@ push_one_file() { # pkg local_file dest_rel no_backup
       warn "Không đối chiếu được SHA-256 cho $dest_rel; đã đối chiếu dung lượng."
     fi
   fi
-  remote_mv "$pkg" "$part_rel" "$dest_rel" || { err "Không đổi tên được file tạm thành $dest_rel trong package."; return 1; }
-  say "Đã đẩy: $local_file -> Android/data/$pkg/$dest_rel ($(human_size "${local_size:-0}"))"
+  remote_mv "$target" "$part_rel" "$dest_rel" || { err "Không đổi tên được file tạm thành $dest_rel trong thư mục làm việc."; return 1; }
+  say "Đã đẩy: $local_file -> $(android_display "$target" "$dest_rel") ($(human_size "${local_size:-0}"))"
   return 0
 }
 
 cmd_push() {
   parse_opts "$@" || return 1
-  local pkg="${POS[0]:-}" src_in="${POS[1]:-}" dest_in="${POS[2]:-}"
-  [ -n "$pkg" ] && [ -n "$src_in" ] || { err "Cách dùng: adata push <package> <file-trong-Download> [thư-mục-con-đích] [--from <thư-mục-con-của-Download>] [--yes] [--no-backup]"; return 1; }
-  require_package "$pkg" || return 1
+  local target_in="${POS[0]:-}" target="" src_in="${POS[1]:-}" dest_in="${POS[2]:-}"
+  [ "${#POS[@]}" -ge 2 ] && [ -n "$src_in" ] || { err "Cách dùng: adata push <thư-mục-Android> <file-trong-Download> [thư-mục-con-đích] [--from <thư-mục-con-của-Download>] [--yes] [--no-backup]"; return 1; }
+  target="$(parse_target_arg "$target_in")" || return 1
   local dest_rel=""
-  dest_rel="$(normalize_rel "$dest_in")" || { err "Thư mục đích trong package không hợp lệ: '$dest_in' (không dùng ..)."; return 1; }
+  dest_rel="$(normalize_rel "$dest_in")" || { err "Thư mục đích trong thư mục làm việc không hợp lệ: '$dest_in' (không dùng ..)."; return 1; }
   # Nguồn phía Download
   local src_abs="" src_rel_display=""
   if [ -n "$OPT_FROM" ]; then
@@ -1331,29 +1480,38 @@ cmd_push() {
     err "Không tìm thấy file nguồn trong Download: $(download_display "$src_rel_display")"
     return 1
   fi
-  ensure_backend "$pkg" || return 1
+  local final_rel=""
+  final_rel="$(join_rel "$dest_rel" "$(basename "$src_abs")")"
+  if protected_android_path "$(join_rel "$target" "$final_rel")"; then
+    err "Không đẩy trực tiếp lên $(android_display "$target" "$final_rel") vì đây là thư mục hệ thống của Android. Hãy chọn thư mục đích cụ thể bên trong, ví dụ data/<package>."
+    return 1
+  fi
+  ensure_backend "$target" 0 || return 1
   say "Nguồn: $(download_display "$src_rel_display")"
   if [ -d "$src_abs" ]; then
-    say "Đích: Android/data/$pkg/${dest_rel:+$dest_rel/}$(basename "$src_abs")/ (backend: $(backend_label))"
+    say "Đích: $(android_display "$target" "$final_rel")/ (backend: $(backend_label))"
   else
-    say "Đích: Android/data/$pkg/${dest_rel:+$dest_rel/}$(basename "$src_abs") (backend: $(backend_label))"
+    say "Đích: $(android_display "$target" "$final_rel") (backend: $(backend_label))"
   fi
-  warn "Hãy đóng app đích trước khi ghi đè dữ liệu của nó, nếu không app có thể ghi đè ngược lại."
-  if ! confirm "Tiếp tục đẩy vào Android/data/$pkg?"; then
+  if [ -n "$(target_package "$target")" ]; then
+    warn "Hãy đóng app đích trước khi ghi đè dữ liệu của nó, nếu không app có thể ghi đè ngược lại."
+  fi
+  if ! confirm "Tiếp tục đẩy vào $(android_display "$target")?"; then
     err "Đã hủy (cần xác nhận, hoặc thêm --yes khi chạy không tương tác)."
     return 1
   fi
+  remote_mkdir_p "$target" "$dest_rel" || { err "Không tạo được thư mục đích: $(android_display "$target" "$dest_rel")"; return 1; }
   local rc=0 ok=0 fail=0
   if [ -d "$src_abs" ]; then
     local base_dest="" f="" rel_from_src=""
     if [ -n "$dest_rel" ]; then base_dest="$dest_rel/$(basename "$src_abs")"; else base_dest="$(basename "$src_abs")"; fi
-    remote_mkdir_p "$pkg" "$base_dest" || { err "Không tạo được thư mục đích trong package."; return 1; }
+    remote_mkdir_p "$target" "$base_dest" || { err "Không tạo được thư mục đích trong Android."; return 1; }
     while IFS= read -r f; do
       rel_from_src="${f#"$src_abs"/}"
       if [ -d "$f" ]; then
-        remote_mkdir_p "$pkg" "$base_dest/$rel_from_src" || fail=$((fail+1))
+        remote_mkdir_p "$target" "$base_dest/$rel_from_src" || fail=$((fail+1))
       else
-        if push_one_file "$pkg" "$f" "$base_dest/$rel_from_src" "$OPT_NO_BACKUP"; then ok=$((ok+1)); else fail=$((fail+1)); fi
+        if push_one_file "$target" "$f" "$base_dest/$rel_from_src" "$OPT_NO_BACKUP"; then ok=$((ok+1)); else fail=$((fail+1)); fi
       fi
     done <<EOF
 $(find -L "$src_abs" -mindepth 1 2>/dev/null | sort)
@@ -1363,35 +1521,40 @@ EOF
   else
     local final_dest=""
     if [ -n "$dest_rel" ]; then final_dest="$dest_rel/$(basename "$src_abs")"; else final_dest="$(basename "$src_abs")"; fi
-    push_one_file "$pkg" "$src_abs" "$final_dest" "$OPT_NO_BACKUP" || rc=1
+    push_one_file "$target" "$src_abs" "$final_dest" "$OPT_NO_BACKUP" || rc=1
   fi
-  if [ "$rc" -ne 0 ]; then log_op "push" "$pkg" "$src_rel_display -> $dest_rel" "fail"; return 1; fi
+  if [ "$rc" -ne 0 ]; then log_op "push" "$(android_display "$target")" "$src_rel_display -> $dest_rel" "fail"; return 1; fi
   if [ -n "$OPT_FROM" ]; then save_recent_folder push "$OPT_FROM"; else save_recent_folder push "$DL_REL"; fi
-  log_op "push" "$pkg" "$src_rel_display -> $dest_rel" "ok"
+  log_op "push" "$(android_display "$target")" "$src_rel_display -> $dest_rel" "ok"
   return 0
 }
 
 cmd_backup() {
   parse_opts "$@" || return 1
-  local pkg="${POS[0]:-}"
-  [ -n "$pkg" ] || { err "Cách dùng: adata backup <package> [--to <thư-mục-con-của-Download>] [--yes] [--compress]"; return 1; }
-  require_package "$pkg" || return 1
+  local target_in="${POS[0]:-}" target=""
+  [ "${#POS[@]}" -ge 1 ] || { err "Cách dùng: adata backup <thư-mục-Android> [--to <thư-mục-con-của-Download>] [--yes] [--compress]"; return 1; }
+  target="$(parse_target_arg "$target_in")" || return 1
+  if protected_android_path "$target"; then
+    err "Không sao lưu toàn bộ $(android_display "$target") vì quá lớn và chứa dữ liệu của nhiều app. Hãy chọn thư mục cụ thể, ví dụ data/<package>, obb/<package> hoặc media/<package>."
+    return 1
+  fi
   local to_input="$OPT_TO"
-  [ -z "$to_input" ] && to_input="$(custom_folder_for backup "$pkg")"
+  [ -z "$to_input" ] && to_input="$(custom_folder_for backup "$target")"
   resolve_download_dir "$to_input" 1 || return 1
   local base_abs="$DL_ABS" base_rel="$DL_REL"
-  ensure_backend "$pkg" || return 1
+  ensure_backend "$target" || return 1
   local bak_name="backup-$(now_stamp)" bak_abs="" n=1
   bak_abs="$base_abs/$bak_name"
   while [ -e "$bak_abs" ]; do bak_name="backup-$(now_stamp)-$n"; bak_abs="$base_abs/$bak_name"; n=$((n+1)); done
   mkdir -p "$bak_abs" || { err "Không tạo được thư mục sao lưu: $bak_abs"; return 1; }
-  say "Sao lưu Android/data/$pkg -> $(download_display "${base_rel:+$base_rel/}$bak_name") (backend: $(backend_label))"
+  say "Sao lưu $(android_display "$target") -> $(download_display "${base_rel:+$base_rel/}$bak_name") (backend: $(backend_label))"
   local saved_conflict="$CONFLICT_MODE"; CONFLICT_MODE="overwrite"
-  pull_tree "$pkg" "" "$bak_abs" 0
+  pull_tree "$target" "" "$bak_abs" 0
   local rc=$?
   CONFLICT_MODE="$saved_conflict"
   {
-    printf 'package=%s\n' "$pkg"
+    printf 'target=%s\n' "$(android_display "$target")"
+    printf 'package=%s\n' "$(target_package "$target")"
     printf 'time=%s\n' "$(now_iso)"
     printf 'backend=%s\n' "$BACKEND"
     printf 'files=%s\n' "$PULL_OK"
@@ -1414,11 +1577,11 @@ cmd_backup() {
   fi
   save_recent_folder backup "$base_rel"
   if [ "$rc" -ne 0 ] || [ "$PULL_FAIL" -ne 0 ]; then
-    log_op "backup" "$pkg" "$base_rel/$bak_name" "partial-fail"
+    log_op "backup" "$(android_display "$target")" "$base_rel/$bak_name" "partial-fail"
     err "Sao lưu chưa hoàn chỉnh (có $PULL_FAIL file lỗi). Xem log ở trên."
     return 1
   fi
-  log_op "backup" "$pkg" "$base_rel/$bak_name" "ok"
+  log_op "backup" "$(android_display "$target")" "$base_rel/$bak_name" "ok"
   # In đường dẫn để menu/test dùng
   printf 'BACKUP_PATH=%s\n' "$bak_abs"
   return 0
@@ -1426,11 +1589,15 @@ cmd_backup() {
 
 cmd_restore() {
   parse_opts "$@" || return 1
-  local pkg="${POS[0]:-}"
-  [ -n "$pkg" ] || { err "Cách dùng: adata restore <package> [--from <thư-mục-con-của-Download>] [--backup <tên-backup>] [--yes]"; return 1; }
-  require_package "$pkg" || return 1
+  local target_in="${POS[0]:-}" target=""
+  [ "${#POS[@]}" -ge 1 ] || { err "Cách dùng: adata restore <thư-mục-Android> [--from <thư-mục-con-của-Download>] [--backup <tên-backup>] [--yes]"; return 1; }
+  target="$(parse_target_arg "$target_in")" || return 1
+  if protected_android_path "$target"; then
+    err "Không khôi phục trực tiếp vào $(android_display "$target") vì đây là thư mục hệ thống chứa dữ liệu của nhiều app. Hãy chọn thư mục cụ thể, ví dụ data/<package>, obb/<package> hoặc media/<package>."
+    return 1
+  fi
   local from_input="$OPT_FROM"
-  [ -z "$from_input" ] && from_input="$(custom_folder_for restore "$pkg")"
+  [ -z "$from_input" ] && from_input="$(custom_folder_for restore "$target")"
   resolve_download_dir "$from_input" 0 || return 1
   local from_abs="$DL_ABS" from_rel="$DL_REL" bak_abs="" bak_name=""
   if [ -n "$OPT_BACKUP" ]; then
@@ -1455,16 +1622,28 @@ cmd_restore() {
   if [ -f "$bak_abs/backup-info.txt" ]; then
     say "Thông tin bản sao lưu:"
     sed 's/^/  /' "$bak_abs/backup-info.txt"
-    local info_pkg=""
+    local info_target="" info_pkg="" info_target_rel=""
+    info_target="$(grep '^target=' "$bak_abs/backup-info.txt" 2>/dev/null | head -n 1 | cut -d= -f2-)"
     info_pkg="$(grep '^package=' "$bak_abs/backup-info.txt" 2>/dev/null | head -n 1 | cut -d= -f2-)"
-    if [ -n "$info_pkg" ] && [ "$info_pkg" != "$pkg" ]; then
-      err "Bản sao lưu này của package $info_pkg, không khớp package đích $pkg. Đã dừng để an toàn."
+    if [ -n "$info_target" ]; then
+      info_target_rel="$(resolve_target_input "$info_target" 2>/dev/null || printf '__invalid__')"
+      if [ "$info_target_rel" != "$target" ]; then
+        err "Bản sao lưu này của $info_target, không khớp thư mục đích $(android_display "$target"). Đã dừng để an toàn."
+        return 1
+      fi
+    elif [ -n "$info_pkg" ] && [ "$target" != "data/$info_pkg" ]; then
+      # Bản sao lưu cũ chỉ ghi package= và luôn thuộc Android/data/<package>.
+      err "Bản sao lưu cũ này của Android/data/$info_pkg, không khớp thư mục đích $(android_display "$target"). Đã dừng để an toàn."
       return 1
     fi
   fi
-  ensure_backend "$pkg" || return 1
-  warn "Khôi phục sẽ ghi đè các file trùng tên trong Android/data/$pkg (không xóa file thừa). Hãy đóng app đích trước."
-  if ! confirm "Tiếp tục khôi phục vào Android/data/$pkg?"; then
+  ensure_backend "$target" 0 || return 1
+  if ! remote_is_dir "$target" ""; then
+    warn "Thư mục đích $(android_display "$target") chưa tồn tại; adata sẽ tạo thư mục này khi khôi phục."
+  fi
+  warn "Khôi phục sẽ ghi đè các file trùng tên trong $(android_display "$target") (không xóa file thừa)."
+  [ -n "$(target_package "$target")" ] && warn "Hãy đóng app đích trước khi khôi phục."
+  if ! confirm "Tiếp tục khôi phục vào $(android_display "$target")?"; then
     err "Đã hủy khôi phục (cần xác nhận, hoặc thêm --yes)."
     return 1
   fi
@@ -1474,12 +1653,13 @@ cmd_restore() {
   while [ -e "$pre_abs" ]; do pre_name="pre-restore-$(now_stamp)-$n"; pre_abs="$from_abs/$pre_name"; n=$((n+1)); done
   mkdir -p "$pre_abs" || { err "Không tạo được thư mục sao lưu trạng thái hiện tại."; return 1; }
   local saved_conflict="$CONFLICT_MODE"; CONFLICT_MODE="overwrite"
-  pull_tree "$pkg" "" "$pre_abs" 0
+  pull_tree "$target" "" "$pre_abs" 0
   local pre_rc=$?
   CONFLICT_MODE="$saved_conflict"
-  printf 'package=%s\ntime=%s\nbackend=%s\nfiles=%s\nbytes=%s\nnote=pre-restore\n' \
-    "$pkg" "$(now_iso)" "$BACKEND" "$PULL_OK" "$PULL_BYTES" > "$pre_abs/backup-info.txt"
+  printf 'target=%s\npackage=%s\ntime=%s\nbackend=%s\nfiles=%s\nbytes=%s\nnote=pre-restore\n' \
+    "$(android_display "$target")" "$(target_package "$target")" "$(now_iso)" "$BACKEND" "$PULL_OK" "$PULL_BYTES" > "$pre_abs/backup-info.txt"
   say "Đã sao lưu trạng thái hiện tại vào $(download_display "${from_rel:+$from_rel/}$pre_name") ($PULL_OK file)."
+  remote_mkdir_p "$target" "" || { err "Không tạo được thư mục đích: $(android_display "$target")"; return 1; }
   [ "$pre_rc" -ne 0 ] && warn "Sao lưu trạng thái hiện tại có file lỗi; vẫn tiếp tục khôi phục theo xác nhận của bạn."
   # Đẩy toàn bộ file trong backup (trừ backup-info.txt) trở lại
   local ok=0 fail=0 f="" rel_from_bak=""
@@ -1487,49 +1667,49 @@ cmd_restore() {
     rel_from_bak="${f#"$bak_abs"/}"
     [ "$rel_from_bak" = "backup-info.txt" ] && continue
     if [ -d "$f" ]; then
-      remote_mkdir_p "$pkg" "$rel_from_bak" || fail=$((fail+1))
+      remote_mkdir_p "$target" "$rel_from_bak" || fail=$((fail+1))
     else
-      if push_one_file "$pkg" "$f" "$rel_from_bak" 1; then ok=$((ok+1)); else fail=$((fail+1)); fi
+      if push_one_file "$target" "$f" "$rel_from_bak" 1; then ok=$((ok+1)); else fail=$((fail+1)); fi
     fi
   done <<EOF
 $(find -L "$bak_abs" -mindepth 1 2>/dev/null | sort)
 EOF
   say "Khôi phục xong: thành công $ok file, lỗi $fail."
   save_recent_folder backup "$from_rel"
-  if [ "$fail" -ne 0 ]; then log_op "restore" "$pkg" "$from_rel/$bak_name" "fail"; return 1; fi
-  log_op "restore" "$pkg" "$from_rel/$bak_name" "ok"
+  if [ "$fail" -ne 0 ]; then log_op "restore" "$(android_display "$target")" "$from_rel/$bak_name" "fail"; return 1; fi
+  log_op "restore" "$(android_display "$target")" "$from_rel/$bak_name" "ok"
   return 0
 }
 
 # --- Watch ---
 WATCH_COPIED=0; WATCH_SKIPPED=0; WATCH_FAILED=0
-watch_snapshot() { # pkg rel -> dòng "rel<TAB>size<TAB>mtime" cho file
-  local pkg="$1" rel="$2" listing="" type="" r=""
-  listing="$(remote_find_all "$pkg" "$rel" 32)"
+watch_snapshot() { # target rel -> dòng "rel<TAB>size<TAB>mtime" cho file
+  local target="$1" rel="$2" listing="" type="" r=""
+  listing="$(remote_find_all "$target" "$rel" 32)"
   [ -z "$listing" ] && return 0
   while IFS="$(printf '\t')" read -r type r; do
     [ "$type" = "f" ] || continue
     [ -z "$r" ] && continue
-    printf '%s\t%s\t%s\n' "$r" "$(remote_size "$pkg" "$r")" "$(remote_mtime "$pkg" "$r")"
+    printf '%s\t%s\t%s\n' "$r" "$(remote_size "$target" "$r")" "$(remote_mtime "$target" "$r")"
   done <<EOF
 $listing
 EOF
 }
 
-watch_once() { # pkg rel dest_abs state_file interval
-  local pkg="$1" rel="$2" dest_abs="$3" state_file="$4" interval="$5"
+watch_once() { # target rel dest_abs state_file interval
+  local target="$1" rel="$2" dest_abs="$3" state_file="$4" interval="$5"
   local snap1="" snap2="" line="" r="" sz="" mt="" key="" prev=""
-  snap1="$(watch_snapshot "$pkg" "$rel")"
+  snap1="$(watch_snapshot "$target" "$rel")"
   case "$interval" in ''|*[!0-9]*) interval=0 ;; esac
   [ "$interval" -gt 0 ] && sleep "$interval"
-  snap2="$(watch_snapshot "$pkg" "$rel")"
+  snap2="$(watch_snapshot "$target" "$rel")"
   ensure_dirs || return 1
   touch "$state_file" 2>/dev/null || true
   local new_state=""
   new_state="$CACHE_DIR/watch-state.tmp.$$"
   cp "$state_file" "$new_state" 2>/dev/null || : > "$new_state"
   if [ -z "$snap2" ]; then
-    say "Theo dõi: chưa có file nào trong Android/data/$pkg/$rel."
+    say "Theo dõi: chưa có file nào trong $(android_display "$target" "$rel")."
     mv "$new_state" "$state_file" 2>/dev/null || true
     return 0
   fi
@@ -1553,7 +1733,7 @@ watch_once() { # pkg rel dest_abs state_file interval
       continue
     fi
     local saved_conflict="$CONFLICT_MODE"; CONFLICT_MODE="overwrite"
-    if pull_one_file "$pkg" "$r" "$dest_abs/$r" "overwrite"; then
+    if pull_one_file "$target" "$r" "$dest_abs/$r" "overwrite"; then
       WATCH_COPIED=$((WATCH_COPIED+1))
       grep -Fvx "$r" "$new_state" > "$new_state.2" 2>/dev/null || true
       # Xóa dòng cũ cùng rel (khác size/mtime) rồi ghi dòng mới
@@ -1573,48 +1753,49 @@ EOF
 
 cmd_watch() {
   parse_opts "$@" || return 1
-  local pkg="${POS[0]:-}" rel_in="${POS[1]:-}" rel=""
-  [ -n "$pkg" ] || { err "Cách dùng: adata watch <package> [thư-mục-con] [--to <thư-mục-con-của-Download>] [--interval <giây>] [--once] [--yes]"; return 1; }
-  require_package "$pkg" || return 1
+  local target_in="${POS[0]:-}" target="" rel_in="${POS[1]:-}" rel=""
+  [ "${#POS[@]}" -ge 1 ] || { err "Cách dùng: adata watch <thư-mục-Android> [thư-mục-con] [--to <thư-mục-con-của-Download>] [--interval <giây>] [--once] [--yes]"; return 1; }
+  target="$(parse_target_arg "$target_in")" || return 1
   rel="$(normalize_rel "$rel_in")" || { err "Thư mục theo dõi không hợp lệ: '$rel_in' (không dùng ..)."; return 1; }
   local to_input="$OPT_TO"
-  [ -z "$to_input" ] && to_input="$(custom_folder_for watch "$pkg")"
+  [ -z "$to_input" ] && to_input="$(custom_folder_for watch "$target")"
   resolve_download_dir "$to_input" 1 || return 1
   local dest_abs="$DL_ABS" dest_rel="$DL_REL"
   local interval="${OPT_INTERVAL:-$WATCH_INTERVAL_CFG}"
   case "$interval" in ''|*[!0-9]*) err "Khoảng quét phải là số giây nguyên: $interval"; return 1 ;; esac
-  ensure_backend "$pkg" || return 1
-  if ! remote_is_dir "$pkg" "$rel"; then
-    err "Thư mục theo dõi không tồn tại: Android/data/$pkg/$rel"
+  ensure_backend "$target" || return 1
+  if ! remote_is_dir "$target" "$rel"; then
+    err "Thư mục theo dõi không tồn tại: $(android_display "$target" "$rel")"
     return 1
   fi
   ensure_dirs || return 1
-  local state_file="$CACHE_DIR/watch-${pkg}.tsv"
+  local state_name="$(printf '%s' "${target:-Android}" | tr '/' '_')"
+  local state_file="$CACHE_DIR/watch-${state_name}.tsv"
   WATCH_COPIED=0; WATCH_SKIPPED=0; WATCH_FAILED=0
-  say "Theo dõi Android/data/$pkg/$rel -> $(download_display "$dest_rel") (backend: $(backend_label), quét mỗi ${interval}s, cần dung lượng ổn định qua 2 lần quét)."
+  say "Theo dõi $(android_display "$target" "$rel") -> $(download_display "$dest_rel") (backend: $(backend_label), quét mỗi ${interval}s, cần dung lượng ổn định qua 2 lần quét)."
   if [ "$OPT_ONCE" = "1" ]; then
-    watch_once "$pkg" "$rel" "$dest_abs" "$state_file" "$interval"
+    watch_once "$target" "$rel" "$dest_abs" "$state_file" "$interval"
     say "Theo dõi (một lần): đã copy $WATCH_COPIED file, bỏ qua $WATCH_SKIPPED, lỗi $WATCH_FAILED."
     save_recent_folder watch "$dest_rel"
-    log_op "watch-once" "$pkg" "$rel -> $dest_rel" "copied=$WATCH_COPIED skipped=$WATCH_SKIPPED failed=$WATCH_FAILED"
+    log_op "watch-once" "$(android_display "$target")" "$rel -> $dest_rel" "copied=$WATCH_COPIED skipped=$WATCH_SKIPPED failed=$WATCH_FAILED"
     [ "$WATCH_FAILED" -eq 0 ]
     return $?
   fi
   say "Nhấn Ctrl+C để dừng."
-  trap 'say ""; say "Đã dừng theo dõi. Tổng kết: đã copy $WATCH_COPIED file, bỏ qua $WATCH_SKIPPED, lỗi $WATCH_FAILED."; log_op "watch" "'"$pkg"'" "'"$rel"' -> '"$dest_rel"'" "copied=$WATCH_COPIED skipped=$WATCH_SKIPPED failed=$WATCH_FAILED"; exit 0' INT
+  trap 'say ""; say "Đã dừng theo dõi. Tổng kết: đã copy $WATCH_COPIED file, bỏ qua $WATCH_SKIPPED, lỗi $WATCH_FAILED."; log_op "watch" "'"$(android_display "$target")"'" "'"$rel"' -> '"$dest_rel"'" "copied=$WATCH_COPIED skipped=$WATCH_SKIPPED failed=$WATCH_FAILED"; exit 0' INT
   while true; do
-    watch_once "$pkg" "$rel" "$dest_abs" "$state_file" "$interval"
+    watch_once "$target" "$rel" "$dest_abs" "$state_file" "$interval"
     sleep "$interval"
   done
 }
 
 # --- Liệt kê / tìm kiếm ---
-print_entries() { # pkg rel -> in bảng, đặt ENTRIES[] (tên), ENTRY_TYPES[]
-  local pkg="$1" rel="$2" names="" name="" i=0 sz="" mt="" datestr="" typ=""
+print_entries() { # target rel -> in bảng, đặt ENTRIES[] (tên), ENTRY_TYPES[]
+  local target="$1" rel="$2" names="" name="" i=0 sz="" mt="" datestr="" typ=""
   ENTRIES=(); ENTRY_TYPES=()
-  names="$(remote_list_names "$pkg" "$rel")"
+  names="$(remote_list_names "$target" "$rel")"
   if [ -z "$names" ]; then
-    say "(Thư mục rỗng: Android/data/$pkg/$rel)"
+    say "(Thư mục rỗng: $(android_display "$target" "$rel"))"
     return 0
   fi
   while IFS= read -r name; do
@@ -1622,7 +1803,7 @@ print_entries() { # pkg rel -> in bảng, đặt ENTRIES[] (tên), ENTRY_TYPES[]
     ENTRIES+=("$name")
     local child_rel="$name"
     [ -n "$rel" ] && child_rel="$rel/$name"
-    if remote_is_dir "$pkg" "$child_rel"; then typ="thư mục"; else typ="file"; fi
+    if remote_is_dir "$target" "$child_rel"; then typ="thư mục"; else typ="file"; fi
     ENTRY_TYPES+=("$typ")
   done <<EOF
 $names
@@ -1632,8 +1813,8 @@ EOF
     name="${ENTRIES[$i]}"
     local child_rel2="$name"
     [ -n "$rel" ] && child_rel2="$rel/$name"
-    sz="$(remote_size "$pkg" "$child_rel2")"
-    mt="$(remote_mtime "$pkg" "$child_rel2")"
+    sz="$(remote_size "$target" "$child_rel2")"
+    mt="$(remote_mtime "$target" "$child_rel2")"
     datestr=""
     if [ -n "$mt" ]; then
       datestr="$(date -d "@$mt" '+%Y-%m-%d %H:%M' 2>/dev/null || printf '%s' "$mt")"
@@ -1649,35 +1830,34 @@ ENTRIES=(); ENTRY_TYPES=()
 
 cmd_list() {
   parse_opts "$@" || return 1
-  local pkg="${POS[0]:-$CURRENT_PACKAGE}" rel_in="${POS[1]:-}" rel=""
-  [ -n "$pkg" ] || { err "Cách dùng: adata list [package] [thư-mục-con]"; return 1; }
-  require_package "$pkg" || return 1
+  local target_in="${POS[0]:-$(target_arg)}" target="" rel_in="${POS[1]:-}" rel=""
+  target="$(parse_target_arg "$target_in")" || return 1
   rel="$(normalize_rel "$rel_in")" || { err "Thư mục con không hợp lệ: '$rel_in' (không dùng ..)."; return 1; }
-  ensure_backend "$pkg" || return 1
-  if ! remote_exists "$pkg" "$rel"; then
-    err "Không tồn tại: Android/data/$pkg/$rel"
+  ensure_backend "$target" || return 1
+  if ! remote_exists "$target" "$rel"; then
+    err "Không tồn tại: $(android_display "$target" "$rel")"
     return 1
   fi
-  say "Android/data/$pkg/$rel (backend: $(backend_label))"
-  if remote_is_dir "$pkg" "$rel"; then
-    print_entries "$pkg" "$rel"
+  say "$(android_display "$target" "$rel") (backend: $(backend_label))"
+  if remote_is_dir "$target" "$rel"; then
+    print_entries "$target" "$rel"
   else
-    say "  [file] $rel ($(human_size "$(remote_size "$pkg" "$rel")"))"
+    say "  [file] $rel ($(human_size "$(remote_size "$target" "$rel")"))"
   fi
   return 0
 }
 
 cmd_find() {
   parse_opts "$@" || return 1
-  local pkg="${POS[0]:-$CURRENT_PACKAGE}" keyword="${POS[1]:-}" rel_in="${POS[2]:-}" rel=""
-  [ -n "$pkg" ] && [ -n "$keyword" ] || { err "Cách dùng: adata find <package> <từ-khóa-hoặc-.đuôi> [thư-mục-con]"; return 1; }
-  require_package "$pkg" || return 1
+  local target_in="${POS[0]:-}" target="" keyword="${POS[1]:-}" rel_in="${POS[2]:-}" rel=""
+  [ "${#POS[@]}" -ge 2 ] && [ -n "$keyword" ] || { err "Cách dùng: adata find <thư-mục-Android> <từ-khóa-hoặc-.đuôi> [thư-mục-con]"; return 1; }
+  target="$(parse_target_arg "$target_in")" || return 1
   rel="$(normalize_rel "$rel_in")" || { err "Thư mục con không hợp lệ: '$rel_in'."; return 1; }
-  ensure_backend "$pkg" || return 1
+  ensure_backend "$target" || return 1
   local listing="" type="" r="" count=0 lower_kw="" lower_r=""
-  listing="$(remote_find_all "$pkg" "$rel" 16)"
+  listing="$(remote_find_all "$target" "$rel" 16)"
   lower_kw="$(printf '%s' "$keyword" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')"
-  say "Kết quả tìm '$keyword' trong Android/data/$pkg/$rel:"
+  say "Kết quả tìm '$keyword' trong $(android_display "$target" "$rel"):"
   while IFS="$(printf '\t')" read -r type r; do
     [ -z "$r" ] && continue
     lower_r="$(printf '%s' "$r" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')"
@@ -1685,7 +1865,7 @@ cmd_find() {
       count=$((count+1))
       [ "$count" -gt 200 ] && { say "... (đã giới hạn 200 kết quả)"; break; }
       if [ "$type" = "d" ]; then printf '  %3d. [thư mục] %s/\n' "$count" "$r"
-      else printf '  %3d. [file] %s (%s)\n' "$count" "$r" "$(human_size "$(remote_size "$pkg" "$r")")"; fi
+      else printf '  %3d. [file] %s (%s)\n' "$count" "$r" "$(human_size "$(remote_size "$target" "$r")")"; fi
       ;;
     esac
   done <<EOF
@@ -1698,49 +1878,57 @@ EOF
 # --- Đổi tên / di chuyển / xóa ---
 cmd_mv() {
   parse_opts "$@" || return 1
-  local pkg="${POS[0]:-}" src_in="${POS[1]:-}" dst_in="${POS[2]:-}" src="" dst=""
-  [ -n "$pkg" ] && [ -n "$src_in" ] && [ -n "$dst_in" ] || { err "Cách dùng: adata mv <package> <đường-dẫn-cũ> <đường-dẫn-mới> [--yes]"; return 1; }
-  require_package "$pkg" || return 1
+  local target_in="${POS[0]:-}" target="" src_in="${POS[1]:-}" dst_in="${POS[2]:-}" src="" dst=""
+  [ "${#POS[@]}" -ge 3 ] && [ -n "$src_in" ] && [ -n "$dst_in" ] || { err "Cách dùng: adata mv <thư-mục-Android> <đường-dẫn-cũ> <đường-dẫn-mới> [--yes]"; return 1; }
+  target="$(parse_target_arg "$target_in")" || return 1
   src="$(normalize_rel "$src_in")" || { err "Đường dẫn cũ không hợp lệ: '$src_in' (không dùng ..)."; return 1; }
   dst="$(normalize_rel "$dst_in")" || { err "Đường dẫn mới không hợp lệ: '$dst_in' (không dùng ..)."; return 1; }
   if [ -z "$src" ] || [ -z "$dst" ]; then
-    err "Không được đổi tên/di chuyển chính thư mục gốc của package Android/data/$pkg."
+    err "Không được đổi tên/di chuyển chính thư mục làm việc $(android_display "$target")."
     return 1
   fi
-  ensure_backend "$pkg" || return 1
-  remote_exists "$pkg" "$src" || { err "Không tồn tại: Android/data/$pkg/$src"; return 1; }
-  if remote_exists "$pkg" "$dst"; then
-    err "Đích đã tồn tại, không ghi đè: Android/data/$pkg/$dst"
+  if protected_android_path "$(join_rel "$target" "$src")" || protected_android_path "$(join_rel "$target" "$dst")"; then
+    err "Không được đổi tên/di chuyển thư mục hệ thống Android, Android/data, Android/obb hoặc Android/media."
+    return 1
+  fi
+  ensure_backend "$target" || return 1
+  remote_exists "$target" "$src" || { err "Không tồn tại: $(android_display "$target" "$src")"; return 1; }
+  if remote_exists "$target" "$dst"; then
+    err "Đích đã tồn tại, không ghi đè: $(android_display "$target" "$dst")"
     return 1
   fi
   local parent_rel=""
   case "$dst" in */*) parent_rel="${dst%/*}" ;; esac
-  [ -n "$parent_rel" ] && remote_mkdir_p "$pkg" "$parent_rel"
-  say "Đổi tên/di chuyển: Android/data/$pkg/$src -> Android/data/$pkg/$dst (backend: $(backend_label))"
+  [ -n "$parent_rel" ] && remote_mkdir_p "$target" "$parent_rel"
+  say "Đổi tên/di chuyển: $(android_display "$target" "$src") -> $(android_display "$target" "$dst") (backend: $(backend_label))"
   confirm "Tiếp tục?" || { err "Đã hủy (cần xác nhận hoặc --yes)."; return 1; }
-  if remote_mv "$pkg" "$src" "$dst" && remote_exists "$pkg" "$dst"; then
+  if remote_mv "$target" "$src" "$dst" && remote_exists "$target" "$dst"; then
     say "Đã đổi tên/di chuyển thành công."
-    log_op "mv" "$pkg" "$src -> $dst" "ok"
+    log_op "mv" "$(android_display "$target")" "$src -> $dst" "ok"
     return 0
   fi
   err "Đổi tên/di chuyển thất bại."
-  log_op "mv" "$pkg" "$src -> $dst" "fail"
+  log_op "mv" "$(android_display "$target")" "$src -> $dst" "fail"
   return 1
 }
 
 cmd_rm() {
   parse_opts "$@" || return 1
-  local pkg="${POS[0]:-}" rel_in="${POS[1]:-}" rel=""
-  [ -n "$pkg" ] && [ -n "$rel_in" ] || { err "Cách dùng: adata rm <package> <đường-dẫn> [--yes] [--no-backup] [--to <thư-mục-con-của-Download>]"; return 1; }
-  require_package "$pkg" || return 1
-  rel="$(normalize_rel "$rel_in")" || { err "Đường dẫn không hợp lệ: '$rel_in' (không dùng .. để thoát khỏi package)."; return 1; }
+  local target_in="${POS[0]:-}" target="" rel_in="${POS[1]:-}" rel=""
+  [ "${#POS[@]}" -ge 2 ] && [ -n "$rel_in" ] || { err "Cách dùng: adata rm <thư-mục-Android> <đường-dẫn> [--yes] [--no-backup] [--to <thư-mục-con-của-Download>]"; return 1; }
+  target="$(parse_target_arg "$target_in")" || return 1
+  rel="$(normalize_rel "$rel_in")" || { err "Đường dẫn không hợp lệ: '$rel_in' (không dùng .. để thoát khỏi thư mục làm việc)."; return 1; }
   if [ -z "$rel" ]; then
-    err "Không được xóa chính thư mục gốc của package Android/data/$pkg."
+    err "Không được xóa chính thư mục làm việc $(android_display "$target")."
     return 1
   fi
-  ensure_backend "$pkg" || return 1
-  remote_exists "$pkg" "$rel" || { err "Không tồn tại: Android/data/$pkg/$rel"; return 1; }
-  say "Sắp xóa: Android/data/$pkg/$rel (backend: $(backend_label))"
+  if protected_android_path "$(join_rel "$target" "$rel")"; then
+    err "Không được xóa thư mục hệ thống Android, Android/data, Android/obb hoặc Android/media."
+    return 1
+  fi
+  ensure_backend "$target" || return 1
+  remote_exists "$target" "$rel" || { err "Không tồn tại: $(android_display "$target" "$rel")"; return 1; }
+  say "Sắp xóa: $(android_display "$target" "$rel") (backend: $(backend_label))"
   if [ "$ASSUME_YES" != "1" ]; then
     local ans=""
     printf 'Gõ XOA hoặc gõ lại tên "%s" để xác nhận xóa: ' "$(basename "$rel")"
@@ -1754,38 +1942,39 @@ cmd_rm() {
     warn "Xóa không sao lưu theo lựa chọn của bạn."
   else
     local to_input="$OPT_TO"
-    [ -z "$to_input" ] && to_input="$(custom_folder_for trash "$pkg")/deleted-$(now_stamp)"; to_input="${to_input#/}"
+    [ -z "$to_input" ] && to_input="$(custom_folder_for trash "$target")/deleted-$(now_stamp)"; to_input="${to_input#/}"
     local saved_yes2="$ASSUME_YES"; ASSUME_YES=1
     resolve_download_dir "$to_input" 1 || { ASSUME_YES="$saved_yes2"; return 1; }
     ASSUME_YES="$saved_yes2"
     say "Sao lưu trước khi xóa vào $(download_display "$DL_REL") ..."
     local saved_conflict="$CONFLICT_MODE"; CONFLICT_MODE="rename"
-    if remote_is_dir "$pkg" "$rel"; then
-      pull_tree "$pkg" "$rel" "$DL_ABS" 0
+    if remote_is_dir "$target" "$rel"; then
+      pull_tree "$target" "$rel" "$DL_ABS" 0
       local brc=$?
       CONFLICT_MODE="$saved_conflict"
       if [ "$brc" -ne 0 ]; then err "Sao lưu trước khi xóa có lỗi, dừng xóa để an toàn."; return 1; fi
     else
-      pull_one_file "$pkg" "$rel" "$DL_ABS/$(basename "$rel")" "rename"
+      pull_one_file "$target" "$rel" "$DL_ABS/$(basename "$rel")" "rename"
       local brc2=$?
       CONFLICT_MODE="$saved_conflict"
       if [ "$brc2" -eq 1 ]; then err "Sao lưu trước khi xóa thất bại, dừng xóa để an toàn."; return 1; fi
     fi
   fi
-  if remote_rm "$pkg" "$rel" && ! remote_exists "$pkg" "$rel"; then
-    say "Đã xóa: Android/data/$pkg/$rel"
-    log_op "rm" "$pkg" "$rel" "ok"
+  if remote_rm "$target" "$rel" && ! remote_exists "$target" "$rel"; then
+    say "Đã xóa: $(android_display "$target" "$rel")"
+    log_op "rm" "$(android_display "$target")" "$rel" "ok"
     return 0
   fi
-  err "Xóa thất bại: Android/data/$pkg/$rel"
-  log_op "rm" "$pkg" "$rel" "fail"
+  err "Xóa thất bại: $(android_display "$target" "$rel")"
+  log_op "rm" "$(android_display "$target")" "$rel" "fail"
   return 1
 }
 
 # --- Trạng thái / chẩn đoán ---
 cmd_status() {
   parse_opts "$@" || return 1
-  local pkg="${POS[0]:-$CURRENT_PACKAGE}"
+  local target_in="${POS[0]:-$(target_arg)}" target=""
+  target="$(parse_target_arg "$target_in")" || return 1
   ensure_dirs || true
   say "=== adata $APP_VERSION - Chẩn đoán trạng thái ==="
   local rel_ver="" sdk=""
@@ -1824,41 +2013,38 @@ cmd_status() {
   fi
   command -v sha256sum >/dev/null 2>&1 && say "sha256sum: có." || say "sha256sum: không có (vẫn đối chiếu được dung lượng; cài bằng: pkg install coreutils)."
   command -v tar >/dev/null 2>&1 && say "tar: có (nén sao lưu được)." || say "tar: không có (sao lưu dạng thư mục vẫn được; nén cần: pkg install tar)."
-  if [ -z "$pkg" ]; then
-    say "Package: chưa chọn. Hãy chọn package ở mục 1 hoặc truyền vào: adata status <package>"
-    say "Kết luận: chưa đủ thông tin để kiểm tra thư mục package."
-    return 2
-  fi
-  if ! valid_package "$pkg"; then
-    err "Package không hợp lệ: '$pkg'."
-    return 1
-  fi
-  say "Package: $pkg"
-  say "Thư mục đích: $(pkg_root "$pkg")"
+  say "Thư mục làm việc: $(android_display "$target")"
+  say "Đường dẫn thật: $(target_root "$target")"
+  if [ -n "$(target_package "$target")" ]; then say "Package: $(target_package "$target")"; fi
   local dstate=""
-  dstate="$(direct_pkg_state "$pkg")"
+  dstate="$(direct_target_state "$target")"
   case "$dstate" in
-    ok) say "Truy cập trực tiếp: ĐỌC ĐƯỢC thư mục package." ;;
+    ok) say "Truy cập trực tiếp: ĐỌC ĐƯỢC thư mục làm việc." ;;
     blocked) say "Truy cập trực tiếp: thư mục TỒN TẠI nhưng Android CHẶN Termux đọc (scoped storage từ Android 11)." ;;
     *) say "Truy cập trực tiếp: không đọc được (thư mục không tồn tại hoặc Android đang chặn quyền ở thư mục cha)." ;;
   esac
   if [ "$state" = "device" ]; then
-    if adb_pkg_exists "$pkg"; then
-      say "Qua ADB: THẤY thư mục package, liệt kê thử được."
+    if adb_target_exists "$target"; then
+      say "Qua ADB: THẤY thư mục làm việc, liệt kê thử được."
     else
-      say "Qua ADB: KHÔNG thấy thư mục package (chưa cài/chưa chạy app lần nào, hoặc sai tên package)."
+      say "Qua ADB: KHÔNG thấy thư mục làm việc."
+      target_missing_hint "$target"
     fi
   fi
   # Kết luận backend
   local saved_backend="$BACKEND"
-  if ensure_backend "$pkg" 2>/dev/null; then
-    say "Kết luận: dùng được backend $(backend_label)."
+  if ensure_backend "$target" 0 2>/dev/null; then
+    if remote_is_dir "$target" ""; then
+      say "Kết luận: dùng được backend $(backend_label)."
+    else
+      say "Kết luận: backend $(backend_label) sẵn sàng, nhưng thư mục làm việc chưa tồn tại; push/restore có thể tạo thư mục này nếu ghi được."
+    fi
     BACKEND="$saved_backend"
     return 0
   fi
   BACKEND="$saved_backend"
-  say "Kết luận: CHƯA truy cập được thư mục package."
-  say "Bước tiếp theo: mục 3 thiết lập ADB không dây trên điện thoại; nếu không được, mở app Files của hệ thống để copy thủ công. adata không dùng Shizuku/root nên không tự vượt qua scoped storage được."
+  say "Kết luận: CHƯA truy cập được thư mục làm việc."
+  say "Bước tiếp theo: mục 3 thiết lập ADB không dây trên điện thoại; nếu không được, mở app Files của hệ thống để copy thủ công. adata không tự vượt qua scoped storage được nếu không có ADB không dây."
   return 2
 }
 
@@ -2034,24 +2220,34 @@ menu_update() {
 print_help() {
   print_logo
   cat <<EOF
-adata $APP_VERSION - Làm việc với Android/data/<package> trong Termux
+adata $APP_VERSION - Làm việc với thư mục Android trong Termux
 KHÔNG dùng Shizuku, không rish, không root, không máy tính.
 Backend: trực tiếp nếu đọc thử thật được -> ADB không dây trên điện thoại -> báo lỗi + hướng dẫn Files thủ công.
 
+Thư mục làm việc <thư-mục-Android> là bất kỳ thư mục nào trong /sdcard/Android:
+  .                         chính thư mục Android
+  data/com.example.app      Android/data/com.example.app
+  obb/com.example.app       Android/obb/com.example.app
+  media/com.example.app     Android/media/com.example.app
+  ThuMucKhac/ThuMucCon      Android/ThuMucKhac/ThuMucCon
+  Android/data/com.example.app hoặc /sdcard/Android/data/com.example.app cũng được.
+  com.example.app           tương thích bản cũ, hiểu là data/com.example.app
+
 Cách dùng:
-  adata                      Mở menu tiếng Việt
-  adata status [package]     Chẩn đoán trạng thái và quyền truy cập
+  adata                      Mở menu tiếng Việt (mặc định ở thư mục Android)
+  adata status [thư-mục-Android]
+                             Chẩn đoán trạng thái và quyền truy cập
   adata adb-setup            Thiết lập ADB không dây (ghép nối + kết nối)
   adata adb-connect          Kết nối lại ADB không dây
-  adata list [package] [thư-mục-con]
-  adata find <package> <từ-khóa> [thư-mục-con]
-  adata pull <package> <đường-dẫn-trong-package> [--to <thư-mục-con-của-Download>]
-  adata push <package> <file-trong-Download> [thư-mục-con-đích] [--from <thư-mục-con-của-Download>]
-  adata backup <package> [--to <thư-mục-con-của-Download>] [--compress]
-  adata restore <package> [--from <thư-mục-con-của-Download>] [--backup <tên-backup>]
-  adata watch <package> [thư-mục-con] [--to <thư-mục-con-của-Download>] [--interval <giây>] [--once]
-  adata mv <package> <cũ> <mới>
-  adata rm <package> <đường-dẫn> [--to <thư-mục-con-sao-lưu-trước-khi-xóa>]
+  adata list [thư-mục-Android] [thư-mục-con]
+  adata find <thư-mục-Android> <từ-khóa> [thư-mục-con]
+  adata pull <thư-mục-Android> <đường-dẫn-trong-thư-mục> [--to <thư-mục-con-của-Download>]
+  adata push <thư-mục-Android> <file-trong-Download> [thư-mục-con-đích] [--from <thư-mục-con-của-Download>]
+  adata backup <thư-mục-Android> [--to <thư-mục-con-của-Download>] [--compress]
+  adata restore <thư-mục-Android> [--from <thư-mục-con-của-Download>] [--backup <tên-backup>]
+  adata watch <thư-mục-Android> [thư-mục-con] [--to <thư-mục-con-của-Download>] [--interval <giây>] [--once]
+  adata mv <thư-mục-Android> <cũ> <mới>
+  adata rm <thư-mục-Android> <đường-dẫn> [--to <thư-mục-con-sao-lưu-trước-khi-xóa>]
   adata update [--check] [--yes] [--force]
                              Kiểm tra/cập nhật bản mới từ GitHub (không hạ cấp)
   adata config [show]        Xem thiết lập thư mục tùy chỉnh
@@ -2060,11 +2256,24 @@ Cách dùng:
   adata install              Cài lệnh adata vào ~/.local/bin
   adata --help | --version
 
+Ví dụ:
+  adata list .                         Liệt kê Android (data, obb, media, ...)
+  adata list obb/com.example.app       Liệt kê Android/obb/com.example.app
+  adata pull media/com.example.app anh.jpg --to Anh/2026
+  adata push data/com.example.app save.dat files --from Game/Save
+  adata backup obb/com.example.app --to MyBackups/2026
+
 Thư mục con của Download:
   --to/--from nhận đường dẫn tương đối so với Download, nhiều cấp được:
-    adata pull com.example.app files/save.dat --to Game/Save/2026
-    adata push com.example.app save.dat files --from Game/Save
+    adata pull data/com.example.app files/save.dat --to Game/Save/2026
+    adata push data/com.example.app save.dat files --from Game/Save
+  Mẫu thư mục tùy chỉnh hỗ trợ {android}, {target} và {package}.
   Đường dẫn tương đối chứa .. thoát khỏi Download sẽ bị từ chối.
+
+An toàn:
+  Không xóa/đổi tên Android, Android/data, Android/obb hoặc Android/media.
+  Không sao lưu/khôi phục toàn bộ các thư mục hệ thống đó; hãy chọn thư mục
+  cụ thể như data/<package>, obb/<package> hoặc media/<package>.
 
 Cờ chung:
   --yes            Đồng ý tạo thư mục đích/xác nhận khi chạy không tương tác
@@ -2076,9 +2285,9 @@ Cờ chung:
   --no-backup      Không sao lưu trước ghi đè/xóa (nguy hiểm, có cảnh báo)
 
 Giới hạn thật: từ Android 11, Termux thường không đọc trực tiếp được
-Android/data/<package> của app khác. adata dùng ADB không dây tự kết nối
-trên điện thoại để làm việc; một số dữ liệu vẫn có thể bị Android chặn cả
-với shell, khi đó adata báo đúng lỗi và dừng an toàn.
+Android/data/<package> hoặc Android/obb/<package> của app khác. adata dùng
+ADB không dây tự kết nối trên điện thoại để làm việc; một số dữ liệu vẫn có
+thể bị Android chặn cả với shell, khi đó adata báo đúng lỗi và dừng an toàn.
 Mã ghép nối ADB không bao giờ được lưu; chỉ lưu IP:cổng kết nối (chmod 600).
 EOF
 }
@@ -2091,7 +2300,11 @@ print_guide() {
 3. Bật Tùy chọn nhà phát triển > Gỡ lỗi không dây trên điện thoại.
 4. Vào mục 3, ghép nối bằng mã 6 số (mã không được lưu), script tự kết nối.
    Mẹo: mở Termux dạng cửa sổ nổi/chia đôi để mã ghép nối không đổi.
-5. Chọn package ở mục 1, kiểm tra ở mục 2, rồi liệt kê/copy ở mục 5-8.
+5. Menu mặc định làm việc ở thư mục Android. Vào mục 1 để đổi sang
+   data/<package>, obb/<package>, media/<package> hoặc thư mục con khác;
+   nhập package trần như com.example.app sẽ hiểu là data/com.example.app.
+6. Kiểm tra ở mục 2, rồi liệt kê/copy ở mục 5-8. Khi duyệt ở mục 5,
+   nhập c để đặt thư mục đang xem làm thư mục làm việc.
 Mọi thao tác phía Download đều chọn được thư mục con nhiều cấp, ví dụ
 Download/Game/Save/2026, không chỉ gốc Download.
 
@@ -2100,9 +2313,10 @@ Lỗi thường gặp:
   cổng ghép nối. Lấy mã mới ở màn hình "Ghép nối bằng mã" rồi thử lại.
 - Kết nối lại thất bại sau khởi động lại: cổng kết nối đã đổi. Chạy mục 4
   (tự tìm qua mDNS), nếu vẫn không được thì ghép nối lại ở mục 3.
-- Không thấy thư mục package: app chưa cài, chưa chạy lần nào, hoặc sai
+- Không thấy thư mục của app: app chưa cài, chưa chạy lần nào, hoặc sai
   tên package. Mở app đó một lần rồi kiểm tra lại.
-- Android chặn đọc trực tiếp: bình thường từ Android 11. Dùng ADB không dây.
+- Android chặn đọc trực tiếp: bình thường từ Android 11, nhất là data/obb.
+  Dùng ADB không dây ở mục 3.
 - File copy ra bị thiếu: app đích đang ghi file. Đóng app rồi copy lại;
   adata đã kiểm tra dung lượng ổn định và đối chiếu dung lượng/SHA-256.
 - Không ghi được Download: chạy termux-setup-storage và cấp quyền lại.
@@ -2129,78 +2343,112 @@ cmd_install_self() {
 }
 
 # --- Menu ---
-require_current_package() {
-  if [ -z "$CURRENT_PACKAGE" ]; then
-    warn "Chưa chọn package. Hãy chọn ở mục 1 trước."
-    return 1
-  fi
+require_current_target() {
+  # Rỗng nghĩa là gốc Android, vẫn là thư mục làm việc hợp lệ.
   return 0
 }
 
-menu_choose_package() {
+menu_choose_target() {
   local -a recents=()
-  local line="" input="" idx=0
+  local line="" input="" idx=0 existing="" duplicate=0
+  # Thư mục đã dùng gần đây ở bản mới.
+  if [ -f "$TARGETS_FILE" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      [ -n "$line" ] || continue
+      duplicate=0
+      for existing in "${recents[@]}"; do [ "$existing" = "$line" ] && duplicate=1; done
+      [ "$duplicate" = "1" ] && continue
+      recents+=("$line")
+    done < "$TARGETS_FILE"
+  fi
+  # Package đã dùng ở bản cũ được chuyển thành data/<package>.
   if [ -f "$PACKAGES_FILE" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
-      [ -n "$line" ] && recents+=("$line")
+      valid_package "$line" || continue
+      line="data/$line"
+      duplicate=0
+      for existing in "${recents[@]}"; do [ "$existing" = "$line" ] && duplicate=1; done
+      [ "$duplicate" = "1" ] && continue
+      recents+=("$line")
     done < "$PACKAGES_FILE"
   fi
-  if [ "${#recents[@]}" -gt 0 ]; then
-    say "Package đã dùng gần đây:"
-    idx=0
-    while [ "$idx" -lt "${#recents[@]}" ]; do
-      printf '  %2d. %s\n' "$((idx+1))" "${recents[$idx]}"
-      idx=$((idx+1))
-    done
-    say "  0. Nhập package mới"
-    prompt_line "Chọn số hoặc nhập package" input "0"
-  else
-    prompt_line "Nhập package (ví dụ com.example.app)" input ""
-  fi
-  local pkg=""
+
+  say "Thư mục làm việc hiện tại: $(android_display "$CURRENT_TARGET")"
+  say "Chọn nhanh:"
+  say "   0. Android (gốc /sdcard/Android)"
+  idx=0
+  while [ "$idx" -lt "${#recents[@]}" ]; do
+    printf '  %2d. %s\n' "$((idx+1))" "$(android_display "${recents[$idx]}")"
+    idx=$((idx+1))
+  done
+  say "Hoặc nhập trực tiếp: data/<package>, obb/<package>, media/<package>,"
+  say "một thư mục con khác của Android, hoặc package trần com.example.app"
+  say "(package trần được hiểu là data/com.example.app)."
+  prompt_line "Chọn số hoặc nhập thư mục trong Android (Enter = Android)" input "0"
+
+  local target=""
   case "$input" in
-    ''|0)
-      prompt_line "Nhập package (ví dụ com.example.app)" pkg "" ;;
+    ''|0) target="" ;;
     *[!0-9]*)
-      pkg="$input" ;;
+      target="$(parse_target_arg "$input")" || return 1 ;;
     *)
       if [ "$input" -ge 1 ] && [ "$input" -le "${#recents[@]}" ]; then
-        pkg="${recents[$((input-1))]}"
+        target="${recents[$((input-1))]}"
       else
         warn "Số ngoài phạm vi."
         return 1
       fi ;;
   esac
-  require_package "$pkg" || return 1
-  CURRENT_PACKAGE="$pkg"
-  config_set current_package "$pkg" || warn "Không lưu được package hiện tại vào config."
-  save_package_recent "$pkg"
-  say "Package hiện tại: $pkg"
-  say "Thư mục đích: $(pkg_root "$pkg")"
-  if ensure_backend "$pkg"; then
-    say "Truy cập được qua backend: $(backend_label)."
+
+  CURRENT_TARGET="$target"
+  config_set current_target "$target" || warn "Không lưu được thư mục làm việc vào config."
+  save_target_recent "$target"
+  say "Thư mục làm việc hiện tại: $(android_display "$target")"
+  say "Đường dẫn thật: $(target_root "$target")"
+  if ensure_backend "$target" 0; then
+    if remote_is_dir "$target" ""; then
+      say "Truy cập được qua backend: $(backend_label)."
+    else
+      warn "Thư mục chưa tồn tại; push/restore có thể tạo thư mục này qua backend $(backend_label) nếu ghi được."
+    fi
   else
-    warn "Chưa truy cập được thư mục package (xem hướng dẫn ở trên). Package vẫn đã được lưu để dùng sau khi kết nối ADB."
+    warn "Chưa truy cập được thư mục này (xem hướng dẫn ở trên). Thư mục vẫn đã được lưu để dùng sau khi kết nối ADB."
   fi
   return 0
 }
 
 menu_browse() {
-  require_current_package || return 1
-  ensure_backend "$CURRENT_PACKAGE" || return 1
+  require_current_target || return 1
+  ensure_backend "$CURRENT_TARGET" || return 1
   local rel="" input="" page=1
   while true; do
-    screen_header "Android/data/$CURRENT_PACKAGE/$rel (backend: $(backend_label))"
-    print_entries "$CURRENT_PACKAGE" "$rel"
+    screen_header "$(android_display "$CURRENT_TARGET" "$rel") (backend: $(backend_label))"
+    print_entries "$CURRENT_TARGET" "$rel"
     local total=${#ENTRIES[@]} pages=1
     pages=$(( (total + 19) / 20 )); [ "$pages" -lt 1 ] && pages=1
     [ "$total" -gt 20 ] && say "Trang $page/$pages (n/p để chuyển trang; danh sách đầy đủ vẫn chọn theo số được)"
-    say "Nhập số để vào thư mục con, .. để lên thư mục cha, 0 để quay lại menu."
+    say "Nhập số để vào thư mục con, .. để lên thư mục cha, c để đặt thư mục đang xem làm thư mục làm việc, 0 để quay lại menu."
     printf 'Lựa chọn: '
     IFS= read -r input || return 0
     case "$input" in
       0) return 0 ;;
-      ..) case "$rel" in */*) rel="${rel%/*}" ;; *) rel="" ;; esac; page=1 ;;
+      ..)
+        if [ -n "$rel" ]; then
+          case "$rel" in */*) rel="${rel%/*}" ;; *) rel="" ;; esac
+        elif [ -n "$CURRENT_TARGET" ]; then
+          case "$CURRENT_TARGET" in */*) CURRENT_TARGET="${CURRENT_TARGET%/*}" ;; *) CURRENT_TARGET="" ;; esac
+          config_set current_target "$CURRENT_TARGET" || true
+          save_target_recent "$CURRENT_TARGET"
+          ensure_backend "$CURRENT_TARGET" || return 1
+        fi
+        page=1 ;;
+      c|C)
+        CURRENT_TARGET="$(join_rel "$CURRENT_TARGET" "$rel")"
+        rel=""
+        config_set current_target "$CURRENT_TARGET" || warn "Không lưu được thư mục làm việc vào config."
+        save_target_recent "$CURRENT_TARGET"
+        say "Đã đặt thư mục làm việc: $(android_display "$CURRENT_TARGET")"
+        page=1 ;;
       n|N) [ "$page" -lt "$pages" ] && page=$((page+1)) ;;
       p|P) [ "$page" -gt 1 ] && page=$((page-1)) ;;
       ''|*[!0-9]*) warn "Lựa chọn không hợp lệ." ;;
@@ -2212,10 +2460,10 @@ menu_browse() {
             page=1
           else
             local child="$name"; [ -n "$rel" ] && child="$rel/$name"
-            say "File: Android/data/$CURRENT_PACKAGE/$child ($(human_size "$(remote_size "$CURRENT_PACKAGE" "$child")"))"
+            say "File: $(android_display "$CURRENT_TARGET" "$child") ($(human_size "$(remote_size "$CURRENT_TARGET" "$child")"))"
             if confirm "Copy file này ra thư mục con của Download?"; then
-              if choose_download_subfolder pull "$(custom_folder_for pull "$CURRENT_PACKAGE")"; then
-                ASSUME_YES=0 CONFLICT_MODE="" cmd_pull "$CURRENT_PACKAGE" "$child" --to "$PICKED_REL"
+              if choose_download_subfolder pull "$(custom_folder_for pull "$CURRENT_TARGET")"; then
+                ASSUME_YES=0 CONFLICT_MODE="" cmd_pull "$(target_arg)" "$child" --to "$PICKED_REL"
               fi
             fi
           fi
@@ -2251,13 +2499,13 @@ parse_selection() {
 }
 
 menu_pull() {
-  require_current_package || return 1
-  ensure_backend "$CURRENT_PACKAGE" || return 1
+  require_current_target || return 1
+  ensure_backend "$CURRENT_TARGET" || return 1
   local rel_in="" rel=""
-  prompt_line "Thư mục con trong package để liệt kê (Enter = gốc package)" rel_in ""
+  prompt_line "Thư mục con trong $(android_display "$CURRENT_TARGET") để liệt kê (Enter = thư mục làm việc)" rel_in ""
   rel="$(normalize_rel "$rel_in")" || { warn "Thư mục con không hợp lệ."; return 1; }
-  remote_is_dir "$CURRENT_PACKAGE" "$rel" || { warn "Không phải thư mục hoặc không tồn tại: $rel"; return 1; }
-  print_entries "$CURRENT_PACKAGE" "$rel"
+  remote_is_dir "$CURRENT_TARGET" "$rel" || { warn "Không phải thư mục hoặc không tồn tại: $rel"; return 1; }
+  print_entries "$CURRENT_TARGET" "$rel"
   local total=${#ENTRIES[@]}
   [ "$total" -eq 0 ] && return 0
   local spec=""
@@ -2273,7 +2521,17 @@ $(parse_selection "$spec" "$total")
 EOF
   fi
   [ "${#chosen[@]}" -eq 0 ] && { warn "Chưa chọn mục nào hợp lệ."; return 1; }
-  choose_download_subfolder pull "$(custom_folder_for pull "$CURRENT_PACKAGE")" || { say "Đã hủy chọn thư mục đích."; return 1; }
+  local chosen_idx="" chosen_child=""
+  for chosen_idx in "${chosen[@]}"; do
+    chosen_child="${ENTRIES[$((chosen_idx-1))]}"
+    [ -n "$rel" ] && chosen_child="$rel/$chosen_child"
+    if protected_android_path "$(join_rel "$CURRENT_TARGET" "$chosen_child")"; then
+      warn "Bạn sắp copy toàn bộ $(android_display "$CURRENT_TARGET" "$chosen_child"), dữ liệu có thể rất lớn."
+      confirm "Tiếp tục copy toàn bộ thư mục hệ thống này?" || { say "Đã hủy copy."; return 1; }
+      break
+    fi
+  done
+  choose_download_subfolder pull "$(custom_folder_for pull "$CURRENT_TARGET")" || { say "Đã hủy chọn thư mục đích."; return 1; }
   local flat_ans=""
   prompt_line "Giữ cấu trúc thư mục con? (Enter = giữ, f = trải phẳng)" flat_ans ""
   local idx2="" name="" child="" ok=0 fail=0
@@ -2281,9 +2539,9 @@ EOF
     name="${ENTRIES[$((idx2-1))]}"
     child="$name"; [ -n "$rel" ] && child="$rel/$name"
     if [ "$flat_ans" = "f" ] || [ "$flat_ans" = "F" ]; then
-      ASSUME_YES=1 CONFLICT_MODE="" cmd_pull "$CURRENT_PACKAGE" "$child" --to "$PICKED_REL" --flat --yes && ok=$((ok+1)) || fail=$((fail+1))
+      ASSUME_YES=1 CONFLICT_MODE="" cmd_pull "$(target_arg)" "$child" --to "$PICKED_REL" --flat --yes && ok=$((ok+1)) || fail=$((fail+1))
     else
-      ASSUME_YES=1 CONFLICT_MODE="" cmd_pull "$CURRENT_PACKAGE" "$child" --to "$PICKED_REL" --yes && ok=$((ok+1)) || fail=$((fail+1))
+      ASSUME_YES=1 CONFLICT_MODE="" cmd_pull "$(target_arg)" "$child" --to "$PICKED_REL" --yes && ok=$((ok+1)) || fail=$((fail+1))
     fi
   done
   say "Copy xong: $ok mục thành công, $fail mục lỗi."
@@ -2291,8 +2549,8 @@ EOF
 }
 
 menu_push() {
-  require_current_package || return 1
-  choose_download_subfolder push "$(custom_folder_for push "$CURRENT_PACKAGE")" || { say "Đã hủy chọn thư mục nguồn."; return 1; }
+  require_current_target || return 1
+  choose_download_subfolder push "$(custom_folder_for push "$CURRENT_TARGET")" || { say "Đã hủy chọn thư mục nguồn."; return 1; }
   local src_rel="$PICKED_REL" src_abs="$PICKED_ABS"
   local recursive=""
   prompt_line "Quét đệ quy thư mục con sâu hơn? (Enter = có, n = chỉ cấp này)" recursive ""
@@ -2327,30 +2585,40 @@ $(parse_selection "$spec" "${#items[@]}")
 EOF
   [ "${#chosen[@]}" -eq 0 ] && { warn "Chưa chọn mục nào hợp lệ."; return 1; }
   local dest_in=""
-  prompt_line "Thư mục con đích trong package (Enter = gốc package)" dest_in ""
+  prompt_line "Thư mục con đích trong $(android_display "$CURRENT_TARGET") (Enter = thư mục làm việc)" dest_in ""
   local idx2="" ok=0 fail=0
   for idx2 in "${chosen[@]}"; do
-    ASSUME_YES=0 cmd_push "$CURRENT_PACKAGE" "${items[$((idx2-1))]}" "$dest_in" --from "$src_rel" && ok=$((ok+1)) || fail=$((fail+1))
+    ASSUME_YES=0 cmd_push "$(target_arg)" "${items[$((idx2-1))]}" "$dest_in" --from "$src_rel" && ok=$((ok+1)) || fail=$((fail+1))
   done
   say "Đẩy xong: $ok mục thành công, $fail mục lỗi."
   [ "$fail" -eq 0 ]
 }
 
 menu_backup() {
-  require_current_package || return 1
-  choose_download_subfolder backup "$(custom_folder_for backup "$CURRENT_PACKAGE")" || { say "Đã hủy."; return 1; }
+  require_current_target || return 1
+  if protected_android_path "$CURRENT_TARGET"; then
+    warn "Không sao lưu toàn bộ $(android_display "$CURRENT_TARGET") vì quá lớn và chứa dữ liệu của nhiều app."
+    say "Hãy vào mục 1 chọn thư mục cụ thể như data/<package>, obb/<package> hoặc media/<package> rồi sao lưu lại."
+    return 1
+  fi
+  choose_download_subfolder backup "$(custom_folder_for backup "$CURRENT_TARGET")" || { say "Đã hủy."; return 1; }
   local comp=""
   prompt_line "Nén thêm thành .tar.gz? (y/N)" comp "N"
   if [ "$comp" = "y" ] || [ "$comp" = "Y" ]; then
-    ASSUME_YES=1 cmd_backup "$CURRENT_PACKAGE" --to "$PICKED_REL" --yes --compress
+    ASSUME_YES=1 cmd_backup "$(target_arg)" --to "$PICKED_REL" --yes --compress
   else
-    ASSUME_YES=1 cmd_backup "$CURRENT_PACKAGE" --to "$PICKED_REL" --yes
+    ASSUME_YES=1 cmd_backup "$(target_arg)" --to "$PICKED_REL" --yes
   fi
 }
 
 menu_restore() {
-  require_current_package || return 1
-  choose_download_subfolder restore "$(custom_folder_for restore "$CURRENT_PACKAGE")" || { say "Đã hủy."; return 1; }
+  require_current_target || return 1
+  if protected_android_path "$CURRENT_TARGET"; then
+    warn "Không khôi phục trực tiếp vào $(android_display "$CURRENT_TARGET") vì đây là thư mục hệ thống chứa dữ liệu của nhiều app."
+    say "Hãy vào mục 1 chọn thư mục cụ thể như data/<package>, obb/<package> hoặc media/<package> rồi khôi phục lại."
+    return 1
+  fi
+  choose_download_subfolder restore "$(custom_folder_for restore "$CURRENT_TARGET")" || { say "Đã hủy."; return 1; }
   local from_rel="$PICKED_REL" from_abs="$PICKED_ABS"
   local -a backups=()
   local entry=""
@@ -2372,27 +2640,27 @@ menu_restore() {
   prompt_line "Chọn bản sao lưu (0 để hủy)" choice "0"
   case "$choice" in ''|*[!0-9]*|0) say "Đã hủy khôi phục."; return 1 ;; esac
   if [ "$choice" -lt 1 ] || [ "$choice" -gt "${#backups[@]}" ]; then warn "Số ngoài phạm vi."; return 1; fi
-  warn "Khôi phục sẽ ghi đè file trùng tên trong Android/data/$CURRENT_PACKAGE. Trạng thái hiện tại sẽ được sao lưu trước."
+  warn "Khôi phục sẽ ghi đè file trùng tên trong $(android_display "$CURRENT_TARGET"). Trạng thái hiện tại sẽ được sao lưu trước."
   confirm "Xác nhận lần 1: tiếp tục khôi phục?" || { say "Đã hủy."; return 1; }
   local ans=""
-  printf 'Xác nhận lần 2: gõ lại tên package "%s": ' "$CURRENT_PACKAGE"
+  printf 'Xác nhận lần 2: gõ lại thư mục đích "%s": ' "$(android_display "$CURRENT_TARGET")"
   IFS= read -r ans || ans=""
-  [ "$ans" = "$CURRENT_PACKAGE" ] || { warn "Tên package không khớp, đã hủy khôi phục."; return 1; }
-  ASSUME_YES=1 cmd_restore "$CURRENT_PACKAGE" --from "$from_rel" --backup "${backups[$((choice-1))]}" --yes
+  [ "$ans" = "$(android_display "$CURRENT_TARGET")" ] || [ "$ans" = "$CURRENT_TARGET" ] || { warn "Thư mục đích không khớp, đã hủy khôi phục."; return 1; }
+  ASSUME_YES=1 cmd_restore "$(target_arg)" --from "$from_rel" --backup "${backups[$((choice-1))]}" --yes
 }
 
 menu_watch() {
-  require_current_package || return 1
+  require_current_target || return 1
   local rel_in=""
-  prompt_line "Thư mục con trong package để theo dõi (Enter = gốc package)" rel_in ""
-  choose_download_subfolder pull "$(custom_folder_for pull "$CURRENT_PACKAGE")" || { say "Đã hủy."; return 1; }
+  prompt_line "Thư mục con trong $(android_display "$CURRENT_TARGET") để theo dõi (Enter = thư mục làm việc)" rel_in ""
+  choose_download_subfolder watch "$(custom_folder_for watch "$CURRENT_TARGET")" || { say "Đã hủy."; return 1; }
   local interval=""
   prompt_line "Khoảng quét (giây)" interval "$WATCH_INTERVAL_CFG"
-  ASSUME_YES=1 cmd_watch "$CURRENT_PACKAGE" "$rel_in" --to "$PICKED_REL" --interval "$interval" --yes
+  ASSUME_YES=1 cmd_watch "$(target_arg)" "$rel_in" --to "$PICKED_REL" --interval "$interval" --yes
 }
 
 menu_modify() {
-  require_current_package || return 1
+  require_current_target || return 1
   say "1. Đổi tên / di chuyển"
   say "2. Xóa (có sao lưu trước, xác nhận gõ XOA)"
   say "0. Quay lại"
@@ -2401,13 +2669,13 @@ menu_modify() {
   case "$choice" in
     1)
       local src="" dst=""
-      prompt_line "Đường dẫn cũ trong package" src ""
-      prompt_line "Đường dẫn mới trong package" dst ""
-      ASSUME_YES=0 cmd_mv "$CURRENT_PACKAGE" "$src" "$dst" ;;
+      prompt_line "Đường dẫn cũ trong $(android_display "$CURRENT_TARGET")" src ""
+      prompt_line "Đường dẫn mới trong $(android_display "$CURRENT_TARGET")" dst ""
+      ASSUME_YES=0 cmd_mv "$(target_arg)" "$src" "$dst" ;;
     2)
       local rel=""
-      prompt_line "Đường dẫn cần xóa trong package" rel ""
-      ASSUME_YES=0 cmd_rm "$CURRENT_PACKAGE" "$rel" ;;
+      prompt_line "Đường dẫn cần xóa trong $(android_display "$CURRENT_TARGET")" rel ""
+      ASSUME_YES=0 cmd_rm "$(target_arg)" "$rel" ;;
     *) return 0 ;;
   esac
 }
@@ -2415,7 +2683,7 @@ menu_modify() {
 menu_settings() {
   while true; do
     screen_header "Cài đặt - thư mục tùy chỉnh"
-    say "Package hiện tại: ${CURRENT_PACKAGE:-chưa chọn}"
+    say "Thư mục làm việc: $(android_display "$CURRENT_TARGET")"
     say "Thư mục tùy chỉnh hiện tại (thư mục con của Download):"
     show_custom_folders
     say "Khoảng quét theo dõi: ${WATCH_INTERVAL_CFG}s"
@@ -2485,12 +2753,12 @@ menu_history() {
     say "(Chưa có lịch sử)"
   fi
   if confirm "Xuất log chẩn đoán ra thư mục con của Download?"; then
-    choose_download_subfolder log "$(custom_folder_for log "$CURRENT_PACKAGE")" || { say "Đã hủy xuất log."; return 1; }
+    choose_download_subfolder log "$(custom_folder_for log "$CURRENT_TARGET")" || { say "Đã hủy xuất log."; return 1; }
     local out="$PICKED_ABS/adata-log-$(now_stamp).txt"
     mkdir -p "$PICKED_ABS"
     {
       say "adata $APP_VERSION - log chẩn đoán $(now_iso)"
-      say "Package hiện tại: ${CURRENT_PACKAGE:-chưa chọn}"
+      say "Thư mục làm việc: $(android_display "$CURRENT_TARGET")"
       say "Backend gần nhất: ${BACKEND:-chưa xác định}"
       say "--- Lịch sử ---"
       [ -f "$HISTORY_FILE" ] && cat "$HISTORY_FILE"
@@ -2509,32 +2777,29 @@ menu_main() {
   while true; do
     # Xác định backend hiển thị (không ép kết nối)
     local backend_disp="Chưa kết nối"
-    if [ -n "$CURRENT_PACKAGE" ]; then
-      if [ "$(direct_pkg_state "$CURRENT_PACKAGE")" = "ok" ]; then backend_disp="Trực tiếp"
-      elif adb_connected; then backend_disp="ADB không dây"; fi
-    elif adb_connected; then
-      backend_disp="ADB không dây"
-    fi
+    if target_needs_adb_preference "$CURRENT_TARGET" && adb_connected; then backend_disp="ADB không dây"
+    elif [ "$(direct_target_state "$CURRENT_TARGET")" = "ok" ]; then backend_disp="Trực tiếp"
+    elif adb_connected; then backend_disp="ADB không dây"; fi
     clear_screen
     print_logo
-    say "=== adata $APP_VERSION - Làm việc với Android/data/<package> ==="
-    say "Package hiện tại: ${CURRENT_PACKAGE:-chưa chọn}"
+    say "=== adata $APP_VERSION - Làm việc với thư mục Android ==="
+    say "Thư mục làm việc: $(android_display "$CURRENT_TARGET")"
+    say "Đường dẫn thật: $(target_root "$CURRENT_TARGET")"
     say "Backend đang dùng: $backend_disp"
-    if [ -n "$CURRENT_PACKAGE" ]; then say "Thư mục đích: $(pkg_root "$CURRENT_PACKAGE")"; fi
     if [ -n "$UPDATE_AVAILABLE" ]; then say "Có bản mới: adata $UPDATE_AVAILABLE (đang dùng $APP_VERSION) - chọn mục 16 để cập nhật."; fi
-    say "1. Chọn / đổi package"
+    say "1. Chọn thư mục làm việc trong Android"
     say "2. Kiểm tra trạng thái và chẩn đoán quyền truy cập"
     say "3. Thiết lập ADB không dây (ghép nối + kết nối)"
     say "4. Kết nối lại ADB không dây"
     say "5. Liệt kê thư mục và file (chọn theo số, phân trang)"
     say "6. Tìm file theo tên hoặc đuôi file"
     say "7. Copy file/thư mục ra thư mục con của Download"
-    say "8. Đẩy file/thư mục từ thư mục con của Download vào Android/data/<package>"
-    say "9. Sao lưu toàn bộ thư mục package"
+    say "8. Đẩy file/thư mục từ thư mục con của Download vào Android"
+    say "9. Sao lưu toàn bộ thư mục làm việc"
     say "10. Khôi phục từ bản sao lưu"
     say "11. Theo dõi thư mục, tự copy file mới ra thư mục con của Download"
     say "12. Đổi tên / di chuyển / xóa (có xác nhận, có sao lưu trước)"
-    say "13. Cài đặt (thư mục con của Download cho từng thao tác, package yêu thích, lịch sử)"
+    say "13. Cài đặt (thư mục con của Download cho từng thao tác, lịch sử)"
     say "14. Xem lịch sử thao tác và log chẩn đoán"
     say "15. Hướng dẫn sử dụng và xử lý lỗi thường gặp"
     if [ -n "$UPDATE_AVAILABLE" ]; then say "16. Cập nhật lên bản mới $UPDATE_AVAILABLE"; else say "16. Kiểm tra cập nhật"; fi
@@ -2549,38 +2814,37 @@ menu_main() {
       *) screen_header "Lựa chọn không hợp lệ" ;;
     esac
     case "$choice" in
-      1) menu_choose_package ;;
+      1) menu_choose_target ;;
       2)
-        if require_current_package; then
-          cmd_status "$CURRENT_PACKAGE"
-          if confirm "Kiểm tra ghi thử vào thư mục package (tạo rồi xóa file thử ngay)?"; then
-            if ensure_backend "$CURRENT_PACKAGE"; then
-              local probe_rel=".adata-write-test-$$"
-              if [ "$BACKEND" = "adb" ]; then
-                if "$ADB_BIN" shell "touch $(shq "$(remote_path "$CURRENT_PACKAGE" "$probe_rel")")" >/dev/null 2>&1; then
-                  say "Ghi thử qua ADB: OK."
-                  remote_rm "$CURRENT_PACKAGE" "$probe_rel" || true
-                else warn "Ghi thử qua ADB: THẤT BẠI (Android/app có thể chặn ghi)."; fi
-              else
-                if touch "$(remote_path "$CURRENT_PACKAGE" "$probe_rel")" 2>/dev/null; then
-                  say "Ghi thử trực tiếp: OK."
-                  rm -f "$(remote_path "$CURRENT_PACKAGE" "$probe_rel")"
-                else warn "Ghi thử trực tiếp: THẤT BẠI."; fi
-              fi
+        cmd_status "$(target_arg)"
+        if protected_android_path "$CURRENT_TARGET"; then
+          say "Không ghi thử vào thư mục hệ thống $(android_display "$CURRENT_TARGET"). Hãy chọn thư mục cụ thể ở mục 1 nếu muốn kiểm tra ghi."
+        elif confirm "Kiểm tra ghi thử vào thư mục làm việc (tạo rồi xóa file thử ngay)?"; then
+          if ensure_backend "$CURRENT_TARGET" 0; then
+            remote_mkdir_p "$CURRENT_TARGET" "" || true
+            local probe_rel=".adata-write-test-$$"
+            if [ "$BACKEND" = "adb" ]; then
+              if "$ADB_BIN" shell "touch $(shq "$(remote_path "$CURRENT_TARGET" "$probe_rel")")" >/dev/null 2>&1; then
+                say "Ghi thử qua ADB: OK."
+                remote_rm "$CURRENT_TARGET" "$probe_rel" || true
+              else warn "Ghi thử qua ADB: THẤT BẠI (Android/app có thể chặn ghi)."; fi
+            else
+              if touch "$(remote_path "$CURRENT_TARGET" "$probe_rel")" 2>/dev/null; then
+                say "Ghi thử trực tiếp: OK."
+                rm -f "$(remote_path "$CURRENT_TARGET" "$probe_rel")"
+              else warn "Ghi thử trực tiếp: THẤT BẠI."; fi
             fi
           fi
-        else
-          cmd_status
         fi ;;
       3) cmd_adb_setup ;;
       4) cmd_adb_connect ;;
       5) menu_browse ;;
       6)
-        if require_current_package; then
+        if require_current_target; then
           local kw="" sub=""
           prompt_line "Từ khóa hoặc đuôi file (ví dụ save hoặc .sav)" kw ""
-          prompt_line "Thư mục con để tìm (Enter = toàn bộ package)" sub ""
-          [ -n "$kw" ] && cmd_find "$CURRENT_PACKAGE" "$kw" "$sub"
+          prompt_line "Thư mục con để tìm (Enter = toàn bộ thư mục làm việc)" sub ""
+          [ -n "$kw" ] && cmd_find "$(target_arg)" "$kw" "$sub"
         fi ;;
       7) menu_pull ;;
       8) menu_push ;;
