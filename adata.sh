@@ -2,7 +2,7 @@
 # adata - Làm việc với thư mục Android trong Termux, KHÔNG dùng Shizuku/rish/root/máy tính.
 # Backend: (1) truy cập trực tiếp nếu đọc thử thật được, (2) ADB không dây trên chính điện thoại,
 # (3) báo lỗi rõ ràng + hướng dẫn dùng app Files thủ công. Không giả lập quyền shell.
-APP_VERSION="1.6.0"
+APP_VERSION="1.7.0"
 APP_NAME="adata"
 
 # --- Đường dẫn / cấu hình (env override chỉ để test; mặc định đúng Android/Termux) ---
@@ -18,6 +18,19 @@ if [ -z "$ANDROID_ROOT" ] && [ -n "${ADATA_ANDROID_DATA_ROOT:-}" ]; then
 fi
 [ -n "$ANDROID_ROOT" ] || ANDROID_ROOT="/sdcard/Android"
 ANDROID_ROOT="${ANDROID_ROOT%/}"
+# Gốc quét toàn bộ APK: bộ nhớ dùng chung /sdcard và các volume trong /storage.
+# Env override chỉ để test; nếu Android root tùy chỉnh mà chưa đặt SDCARD root,
+# lấy thư mục cha của Android root làm gốc bộ nhớ dùng chung.
+if [ -n "${ADATA_SDCARD_ROOT:-}" ]; then
+  SDCARD_ROOT="$ADATA_SDCARD_ROOT"
+elif [ -n "${ADATA_ANDROID_ROOT:-}" ] || [ -n "${ADATA_ANDROID_DATA_ROOT:-}" ]; then
+  SDCARD_ROOT="$(dirname "$ANDROID_ROOT")"
+else
+  SDCARD_ROOT="/sdcard"
+fi
+SDCARD_ROOT="${SDCARD_ROOT%/}"; [ -n "$SDCARD_ROOT" ] || SDCARD_ROOT="/"
+STORAGE_ROOT="${ADATA_STORAGE_ROOT:-/storage}"
+STORAGE_ROOT="${STORAGE_ROOT%/}"; [ -n "$STORAGE_ROOT" ] || STORAGE_ROOT="/"
 BACKEND_MODE="${ADATA_BACKEND:-auto}"          # auto | direct | adb
 ADB_BIN="${ADATA_ADB_BIN:-adb}"
 STABLE_WAIT="${ADATA_STABLE_WAIT:-1}"
@@ -88,7 +101,7 @@ menu_title() { # menu_title <số mục>
     9) printf 'Sao lưu toàn bộ thư mục làm việc' ;;
     10) printf 'Khôi phục từ bản sao lưu' ;;
     11) printf 'Theo dõi thư mục, tự copy file mới ra Download' ;;
-    12) printf 'Đổi tên / di chuyển / xóa' ;;
+    12) printf 'Đổi tên / di chuyển / xóa / quét APK' ;;
     13) printf 'Cài đặt' ;;
     14) printf 'Lịch sử thao tác và log chẩn đoán' ;;
     15) printf 'Hướng dẫn sử dụng và xử lý lỗi thường gặp' ;;
@@ -1290,12 +1303,15 @@ EOF
 }
 
 # Phân tích cờ chung cho CLI: đặt OPT_TO, OPT_FROM, OPT_INTERVAL, OPT_ONCE, OPT_COMPRESS,
-# OPT_BACKUP, OPT_NO_BACKUP, OPT_RECURSIVE, OPT_ALL, OPT_DRY_RUN, OPT_SELECT, POS[]
+# OPT_BACKUP, OPT_NO_BACKUP, OPT_RECURSIVE, OPT_ALL, OPT_DRY_RUN, OPT_SELECT,
+# OPT_DELETE, OPT_BUNDLES, OPT_NO_EXPORT, OPT_EXPORT_TO, OPT_SHOW_INSTALLED, OPT_MAX_DEPTH, POS[]
 OPT_TO=""; OPT_FROM=""; OPT_INTERVAL=""; OPT_ONCE=0; OPT_COMPRESS=0; OPT_BACKUP=""; OPT_NO_BACKUP=0
 OPT_RECURSIVE=0; OPT_ALL=0; OPT_DRY_RUN=0; OPT_SELECT=""
+OPT_DELETE=0; OPT_BUNDLES=0; OPT_NO_EXPORT=0; OPT_EXPORT_TO=""; OPT_SHOW_INSTALLED=0; OPT_MAX_DEPTH=""
 parse_opts() {
   OPT_TO=""; OPT_FROM=""; OPT_INTERVAL=""; OPT_ONCE=0; OPT_COMPRESS=0; OPT_BACKUP=""; OPT_NO_BACKUP=0
   OPT_RECURSIVE=0; OPT_ALL=0; OPT_DRY_RUN=0; OPT_SELECT=""
+  OPT_DELETE=0; OPT_BUNDLES=0; OPT_NO_EXPORT=0; OPT_EXPORT_TO=""; OPT_SHOW_INSTALLED=0; OPT_MAX_DEPTH=""
   POS=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -1321,6 +1337,14 @@ parse_opts() {
       --dry-run) OPT_DRY_RUN=1 ;;
       --select) shift; [ "$#" -gt 0 ] || { err "Thiếu giá trị sau --select"; return 1; }; OPT_SELECT="$1" ;;
       --select=*) OPT_SELECT="${1#--select=}" ;;
+      --delete) OPT_DELETE=1 ;;
+      --bundles) OPT_BUNDLES=1 ;;
+      --no-export) OPT_NO_EXPORT=1 ;;
+      --export-to) shift; [ "$#" -gt 0 ] || { err "Thiếu giá trị sau --export-to"; return 1; }; OPT_EXPORT_TO="$1" ;;
+      --export-to=*) OPT_EXPORT_TO="${1#--export-to=}" ;;
+      --show-installed) OPT_SHOW_INSTALLED=1 ;;
+      --max-depth) shift; [ "$#" -gt 0 ] || { err "Thiếu giá trị sau --max-depth"; return 1; }; OPT_MAX_DEPTH="$1" ;;
+      --max-depth=*) OPT_MAX_DEPTH="${1#--max-depth=}" ;;
       --) shift; while [ "$#" -gt 0 ]; do POS+=("$1"); shift; done; break ;;
       -*) err "Cờ không nhận diện được: $1 (xem adata --help)"; return 1 ;;
       *) POS+=("$1") ;;
@@ -2207,6 +2231,498 @@ EOF
   execute_delete_rels "$target" "rm-apk"
 }
 
+
+# --- Quét toàn bộ những nơi có chứa APK ---
+# Phạm vi: /sdcard (Download, Documents, DCIM, Android/...), Android/data|obb|media
+# qua ADB nếu kết nối, thư mục Termux $HOME, volume thẻ nhớ ngoài trong /storage,
+# và APK của app đã cài qua pm list packages -f (chỉ liệt kê, không xóa).
+SCAN_PATHS=(); SCAN_DISPLAY=(); SCAN_BACKUP_RELS=(); SCAN_BACKENDS=(); SCAN_SOURCES=(); SCAN_SIZES=()
+SCAN_SCANNED_SOURCES=(); SCAN_INACCESSIBLE=(); SCAN_SKIPPED_BACKUPS=0; SCAN_TRUNCATED=0
+SCAN_MAX_DEPTH=32; SCAN_REPORT_EXPORTED=""
+INSTALLED_PATHS=(); INSTALLED_PACKAGES=()
+declare -A SCAN_SEEN=()
+
+is_apk_bundle_path() {
+  case "$1" in *.[aA][pP][kK][sS]|*.[xX][aA][pP][kK]|*.[aA][pP][kK][mM]) return 0 ;; *) return 1 ;; esac
+}
+
+is_scan_apk_path() {
+  is_apk_path "$1" && return 0
+  [ "$OPT_BUNDLES" = "1" ] && is_apk_bundle_path "$1"
+}
+
+SCAN_LABEL_DISPLAY=""; SCAN_LABEL_BACKUP=""
+scan_path_labels() { # đường dẫn tuyệt đối -> SCAN_LABEL_DISPLAY + SCAN_LABEL_BACKUP
+  local path="$1" rel_home=""
+  case "$path" in
+    "$SDCARD_ROOT"/*)
+      SCAN_LABEL_DISPLAY="${path#"$SDCARD_ROOT"/}"
+      SCAN_LABEL_BACKUP="$SCAN_LABEL_DISPLAY" ;;
+    "$HOME"/*)
+      rel_home="${path#"$HOME"/}"
+      SCAN_LABEL_DISPLAY="~/$rel_home"
+      SCAN_LABEL_BACKUP="TermuxHome/$rel_home" ;;
+    "$STORAGE_ROOT"/*)
+      SCAN_LABEL_DISPLAY="storage/${path#"$STORAGE_ROOT"/}"
+      SCAN_LABEL_BACKUP="Storage/${path#"$STORAGE_ROOT"/}" ;;
+    /*)
+      SCAN_LABEL_DISPLAY="$path"
+      SCAN_LABEL_BACKUP="${path#/}" ;;
+    *)
+      SCAN_LABEL_DISPLAY="$path"
+      SCAN_LABEL_BACKUP="$path" ;;
+  esac
+}
+
+scan_add_entry() { # path backend source
+  local path="$1" backend="$2" source="$3" sz=""
+  [ -n "$path" ] || return 0
+  is_scan_apk_path "$path" || return 0
+  # Không liệt kê lại bản sao lưu deleted-* của chính adata trong Download,
+  # tránh xóa nhầm bản sao lưu khi chọn tất cả.
+  case "$path" in
+    "$DOWNLOAD_ROOT"/*/deleted-*/*|"$SDCARD_ROOT"/Download/*/deleted-*/*|"$SDCARD_ROOT"/Download/deleted-*/*)
+      SCAN_SKIPPED_BACKUPS=$((SCAN_SKIPPED_BACKUPS+1)); return 0 ;;
+  esac
+  if [ -n "${SCAN_SEEN[$path]:-}" ]; then return 0; fi
+  if [ "${#SCAN_PATHS[@]}" -ge 5000 ]; then SCAN_TRUNCATED=1; return 0; fi
+  SCAN_SEEN["$path"]=1
+  if [ "$backend" = "adb" ]; then
+    sz="$("$ADB_BIN" shell "stat -c %s $(shq "$path")" 2>/dev/null | tr -d '\r' | awk '{print $1}' | head -n 1)"
+  else
+    sz="$(stat -c %s "$path" 2>/dev/null || wc -c < "$path" 2>/dev/null | awk '{print $1}')"
+  fi
+  case "$sz" in ''|*[!0-9]*) sz="" ;; esac
+  scan_path_labels "$path"
+  SCAN_PATHS+=("$path"); SCAN_DISPLAY+=("$SCAN_LABEL_DISPLAY"); SCAN_BACKUP_RELS+=("$SCAN_LABEL_BACKUP")
+  SCAN_BACKENDS+=("$backend"); SCAN_SOURCES+=("$source"); SCAN_SIZES+=("$sz")
+}
+
+scan_note_errors() { # source error_file
+  local source="$1" err_file="$2" n=0
+  [ -s "$err_file" ] || return 0
+  n="$(wc -l < "$err_file" 2>/dev/null | awk '{print $1}')"
+  case "$n" in ''|*[!0-9]*) n=1 ;; esac
+  [ "$n" -gt 0 ] && SCAN_INACCESSIBLE+=("$source: $n dòng lỗi khi quét (một số thư mục con có thể bị Android chặn đọc)")
+}
+
+scan_collect_direct() { # root source prune_mode(sdcard|android|home|none)
+  local root="$1" source="$2" prune_mode="${3:-none}"
+  if [ ! -d "$root" ]; then
+    SCAN_INACCESSIBLE+=("$source: không tồn tại hoặc không phải thư mục ($root)")
+    return 0
+  fi
+  if ! ls "$root" >/dev/null 2>&1; then
+    SCAN_INACCESSIBLE+=("$source: tồn tại nhưng Termux không đọc trực tiếp được ($root)")
+    return 0
+  fi
+  SCAN_SCANNED_SOURCES+=("$source (trực tiếp: $root)")
+  ensure_dirs || true
+  local out_file="$CACHE_DIR/apk-scan-out.$$" err_file="$CACHE_DIR/apk-scan-err.$$" path=""
+  local -a find_args=("$root" -maxdepth "$SCAN_MAX_DEPTH")
+  case "$prune_mode" in
+    sdcard|android)
+      find_args+=( \( -path "$ANDROID_ROOT/data" -o -path "$ANDROID_ROOT/obb" -o -path "$ANDROID_ROOT/media" \) -prune -o ) ;;
+    home)
+      find_args+=( \( -path "$CACHE_DIR" -o -path "$HOME/storage" \) -prune -o ) ;;
+  esac
+  if [ "$OPT_BUNDLES" = "1" ]; then
+    find_args+=( -type f \( -iname '*.apk' -o -iname '*.apks' -o -iname '*.xapk' -o -iname '*.apkm' \) -print )
+  else
+    find_args+=( -type f -iname '*.apk' -print )
+  fi
+  find "${find_args[@]}" > "$out_file" 2> "$err_file" || true
+  while IFS= read -r path; do [ -n "$path" ] && scan_add_entry "$path" "direct" "$source"; done < "$out_file"
+  scan_note_errors "$source" "$err_file"
+  rm -f "$out_file" "$err_file"
+}
+
+scan_collect_adb() { # root source
+  local root="$1" source="$2" out="" path="" pattern=""
+  if ! "$ADB_BIN" shell "test -d $(shq "$root")" >/dev/null 2>&1; then
+    SCAN_INACCESSIBLE+=("$source: qua ADB không thấy thư mục ($root)")
+    return 0
+  fi
+  SCAN_SCANNED_SOURCES+=("$source (ADB không dây: $root)")
+  if [ "$OPT_BUNDLES" = "1" ]; then
+    pattern="\( -iname '*.apk' -o -iname '*.apks' -o -iname '*.xapk' -o -iname '*.apkm' \)"
+  else
+    pattern="-iname '*.apk'"
+  fi
+  out="$("$ADB_BIN" shell "find $(shq "$root") -maxdepth $SCAN_MAX_DEPTH -type f $pattern -print" 2>/dev/null | tr -d '\r')"
+  while IFS= read -r path; do
+    case "$path" in "$root"/*) scan_add_entry "$path" "adb" "$source" ;; esac
+  done <<EOF
+$out
+EOF
+}
+
+scan_collect_installed() {
+  INSTALLED_PATHS=(); INSTALLED_PACKAGES=()
+  adb_connected || return 0
+  local out="" line="" rest="" pkg="" path=""
+  out="$("$ADB_BIN" shell "pm list packages -f" 2>/dev/null | tr -d '\r')"
+  while IFS= read -r line; do
+    case "$line" in package:*) ;; *) continue ;; esac
+    rest="${line#package:}"
+    pkg="${rest##*=}"; path="${rest%=*}"
+    [ -n "$path" ] && [ -n "$pkg" ] || continue
+    INSTALLED_PATHS+=("$path"); INSTALLED_PACKAGES+=("$pkg")
+  done <<EOF
+$out
+EOF
+}
+
+scan_sort_entries() {
+  [ "${#SCAN_PATHS[@]}" -gt 1 ] || return 0
+  local -a order=() paths=() displays=() backups=() backends=() sources=() sizes=()
+  local line="" idx=""
+  while IFS="$(printf '\t')" read -r line idx; do [ -n "$idx" ] && order+=("$idx"); done <<EOF
+$(i=0; while [ "$i" -lt "${#SCAN_DISPLAY[@]}" ]; do printf '%s\t%s\n' "${SCAN_DISPLAY[$i]}" "$i"; i=$((i+1)); done | LC_ALL=C sort)
+EOF
+  for idx in "${order[@]}"; do
+    paths+=("${SCAN_PATHS[$idx]}"); displays+=("${SCAN_DISPLAY[$idx]}"); backups+=("${SCAN_BACKUP_RELS[$idx]}")
+    backends+=("${SCAN_BACKENDS[$idx]}"); sources+=("${SCAN_SOURCES[$idx]}"); sizes+=("${SCAN_SIZES[$idx]}")
+  done
+  SCAN_PATHS=("${paths[@]}"); SCAN_DISPLAY=("${displays[@]}"); SCAN_BACKUP_RELS=("${backups[@]}")
+  SCAN_BACKENDS=("${backends[@]}"); SCAN_SOURCES=("${sources[@]}"); SCAN_SIZES=("${sizes[@]}")
+}
+
+scan_write_report() { # report_file
+  local report_file="$1" i=0 dir="" total=0 unknown=0
+  local -A group_count=() group_bytes=() installed_group=()
+  while [ "$i" -lt "${#SCAN_DISPLAY[@]}" ]; do
+    dir="$(dirname "${SCAN_DISPLAY[$i]}")"
+    group_count["$dir"]=$(( ${group_count[$dir]:-0} + 1 ))
+    if [ -n "${SCAN_SIZES[$i]}" ]; then
+      group_bytes["$dir"]=$(( ${group_bytes[$dir]:-0} + SCAN_SIZES[$i] ))
+      total=$((total+SCAN_SIZES[$i]))
+    else
+      unknown=$((unknown+1))
+    fi
+    i=$((i+1))
+  done
+  i=0
+  while [ "$i" -lt "${#INSTALLED_PATHS[@]}" ]; do
+    case "${INSTALLED_PATHS[$i]}" in
+      /data/app/*) dir="/data/app (app người dùng đã cài)" ;;
+      /system/priv-app/*) dir="/system/priv-app (app hệ thống đặc quyền)" ;;
+      /system/app/*) dir="/system/app (app hệ thống)" ;;
+      /product/priv-app/*) dir="/product/priv-app (app sản phẩm đặc quyền)" ;;
+      /product/app/*) dir="/product/app (app sản phẩm)" ;;
+      /vendor/app/*) dir="/vendor/app (app nhà cung cấp)" ;;
+      *) dir="$(dirname "${INSTALLED_PATHS[$i]}")" ;;
+    esac
+    installed_group["$dir"]=$(( ${installed_group[$dir]:-0} + 1 ))
+    i=$((i+1))
+  done
+  {
+    say "=== adata $APP_VERSION - Quét toàn bộ nơi chứa APK ==="
+    say "Thời gian: $(now_iso)"
+    if [ "$OPT_BUNDLES" = "1" ]; then say "Loại file: .apk, .apks, .xapk, .apkm"; else say "Loại file: .apk (thêm --bundles để gồm .apks/.xapk/.apkm)"; fi
+    say "Độ sâu quét tối đa: $SCAN_MAX_DEPTH cấp"
+    say ""
+    say "Đã quét:"
+    if [ "${#SCAN_SCANNED_SOURCES[@]}" -eq 0 ]; then say "  (không quét được nguồn nào)"; fi
+    for dir in "${SCAN_SCANNED_SOURCES[@]}"; do say "  - $dir"; done
+    if [ "${#SCAN_INACCESSIBLE[@]}" -gt 0 ]; then
+      say "Chưa quét được / quét chưa đầy đủ:"
+      for dir in "${SCAN_INACCESSIBLE[@]}"; do say "  - $dir"; done
+    fi
+    [ "$SCAN_SKIPPED_BACKUPS" -gt 0 ] && say "Đã bỏ qua $SCAN_SKIPPED_BACKUPS file trong thư mục sao lưu deleted-* của adata."
+    [ "$SCAN_TRUNCATED" = "1" ] && say "CẢNH BÁO: đã chạm giới hạn 5000 file cho một lần quét, danh sách dưới đây chưa đầy đủ. Hãy xóa/xuất bớt rồi quét lại."
+    say ""
+    say "Tìm thấy ${#SCAN_PATHS[@]} file trong ${#group_count[@]} thư mục; tổng dung lượng đã biết $(human_size "$total") ($total byte)."
+    [ "$unknown" -gt 0 ] && say "Có $unknown file không đọc được dung lượng; tổng trên chưa gồm các file đó."
+    local current_dir=""
+    i=0
+    while [ "$i" -lt "${#SCAN_DISPLAY[@]}" ]; do
+      dir="$(dirname "${SCAN_DISPLAY[$i]}")"
+      if [ "$dir" != "$current_dir" ]; then
+        current_dir="$dir"
+        say ""
+        say "[$dir] ${group_count[$dir]} file, $(human_size "${group_bytes[$dir]:-0}") (${group_bytes[$dir]:-0} byte)"
+      fi
+      if [ -n "${SCAN_SIZES[$i]}" ]; then
+        printf '  %4d. %s (%s, %s byte) [%s]\n' "$((i+1))" "${SCAN_DISPLAY[$i]}" "$(human_size "${SCAN_SIZES[$i]}")" "${SCAN_SIZES[$i]}" "$([ "${SCAN_BACKENDS[$i]}" = "adb" ] && printf 'ADB' || printf 'Trực tiếp')"
+      else
+        printf '  %4d. %s (không rõ dung lượng) [%s]\n' "$((i+1))" "${SCAN_DISPLAY[$i]}" "$([ "${SCAN_BACKENDS[$i]}" = "adb" ] && printf 'ADB' || printf 'Trực tiếp')"
+      fi
+      i=$((i+1))
+    done
+    say ""
+    if [ "${#INSTALLED_PATHS[@]}" -gt 0 ]; then
+      say "APK của app đã cài qua ADB: ${#INSTALLED_PATHS[@]} package (chỉ liệt kê nơi chứa, không xóa bằng scan-apk)."
+      for dir in "${!installed_group[@]}"; do say "  - $dir: ${installed_group[$dir]} package"; done
+      if [ "$OPT_SHOW_INSTALLED" = "1" ]; then
+        say "Danh sách app đã cài:"
+        i=0
+        while [ "$i" -lt "${#INSTALLED_PATHS[@]}" ]; do
+          say "  - ${INSTALLED_PACKAGES[$i]}: ${INSTALLED_PATHS[$i]}"
+          i=$((i+1))
+        done
+      else
+        say "Thêm --show-installed để liệt kê từng package/đường dẫn app đã cài trên màn hình; báo cáo xuất ra luôn có danh sách đầy đủ ở cuối file."
+      fi
+    else
+      say "APK của app đã cài: chưa liệt kê được (cần ADB không dây đã kết nối để chạy pm list packages -f)."
+    fi
+  } > "$report_file"
+  # Báo cáo xuất ra luôn kèm danh sách app đã cài đầy đủ, kể cả khi màn hình chỉ hiện tổng hợp.
+  if [ "${#INSTALLED_PATHS[@]}" -gt 0 ] && [ "$OPT_SHOW_INSTALLED" != "1" ]; then
+    {
+      say ""
+      say "Danh sách đầy đủ APK của app đã cài:"
+      i=0
+      while [ "$i" -lt "${#INSTALLED_PATHS[@]}" ]; do
+        say "  - ${INSTALLED_PACKAGES[$i]}: ${INSTALLED_PATHS[$i]}"
+        i=$((i+1))
+      done
+    } >> "$report_file"
+  fi
+}
+
+scan_backup_one() { # index dest_file
+  local idx="$1" dest="$2" path="${SCAN_PATHS[$1]}" backend="${SCAN_BACKENDS[$1]}"
+  local part="" final_dest="$dest" local_size="" source_size="${SCAN_SIZES[$1]}" rh="" lh="" n=1
+  mkdir -p "$(dirname "$final_dest")" || { err "Không tạo được thư mục sao lưu: $(dirname "$final_dest")"; return 1; }
+  while [ -e "$final_dest" ]; do
+    final_dest="${dest%.*}-$(now_stamp)-$n.${dest##*.}"; n=$((n+1))
+  done
+  part="${final_dest}.part"; rm -f "$part"
+  if [ "$backend" = "adb" ]; then
+    if ! "$ADB_BIN" pull "$path" "$part" >/dev/null 2>&1; then
+      rm -f "$part"; err "Sao lưu qua ADB thất bại: ${SCAN_DISPLAY[$idx]}"; return 1
+    fi
+    source_size="$("$ADB_BIN" shell "stat -c %s $(shq "$path")" 2>/dev/null | tr -d '\r' | awk '{print $1}' | head -n 1)"
+    rh="$("$ADB_BIN" shell "sha256sum $(shq "$path")" 2>/dev/null | tr -d '\r' | awk '{print $1}' | head -n 1)"
+  else
+    if ! cp "$path" "$part" 2>/dev/null; then
+      rm -f "$part"; err "Sao lưu trực tiếp thất bại: ${SCAN_DISPLAY[$idx]}"; return 1
+    fi
+    source_size="$(stat -c %s "$path" 2>/dev/null || wc -c < "$path" 2>/dev/null | awk '{print $1}')"
+    rh="$(local_sha256 "$path")"
+  fi
+  local_size="$(stat -c %s "$part" 2>/dev/null || wc -c < "$part" 2>/dev/null | awk '{print $1}')"
+  case "$source_size" in ''|*[!0-9]*) ;; *)
+    if [ "$local_size" != "$source_size" ]; then
+      rm -f "$part"; err "Dung lượng sao lưu không khớp: ${SCAN_DISPLAY[$idx]} (nguồn $source_size byte, sao lưu $local_size byte)."; return 1
+    fi ;;
+  esac
+  if [ "$USE_SHA256" = "1" ]; then
+    lh="$(local_sha256 "$part")"
+    if [ -n "$rh" ] && [ -n "$lh" ] && [ "$rh" != "$lh" ]; then
+      rm -f "$part"; err "SHA-256 sao lưu không khớp: ${SCAN_DISPLAY[$idx]}"; return 1
+    fi
+  fi
+  mv "$part" "$final_dest" || { err "Không hoàn tất được file sao lưu: $final_dest"; return 1; }
+  say "Đã sao lưu: ${SCAN_DISPLAY[$idx]} -> $final_dest ($(human_size "${local_size:-0}"))"
+  return 0
+}
+
+scan_delete_selected() { # index...
+  local -a selected=("$@")
+  [ "${#selected[@]}" -gt 0 ] || { err "Chưa chọn file APK nào để xóa."; return 1; }
+  if [ "${#selected[@]}" -gt 1000 ]; then
+    err "Đã chọn ${#selected[@]} file, vượt giới hạn xóa 1000 file một lần. Hãy chọn một phần bằng --select; chưa xóa file nào."
+    return 1
+  fi
+  local idx="" total=0
+  say "Sắp xóa ${#selected[@]} file APK từ danh sách quét toàn bộ:"
+  for idx in "${selected[@]}"; do
+    say "  - ${SCAN_DISPLAY[$idx]} ($(human_size "${SCAN_SIZES[$idx]:-0}"))"
+    [ -n "${SCAN_SIZES[$idx]}" ] && total=$((total+SCAN_SIZES[$idx]))
+  done
+  say "Tổng dung lượng đã biết: $(human_size "$total") ($total byte)."
+  if [ "$ASSUME_YES" != "1" ]; then
+    local ans=""
+    printf 'Gõ XOA để xác nhận xóa %s file trên: ' "${#selected[@]}"
+    IFS= read -r ans || ans=""
+    [ "$ans" = "XOA" ] || { err "Xác nhận không khớp, đã hủy xóa. Chưa xóa file nào."; return 1; }
+  fi
+  local backup_display=""
+  if [ "$OPT_NO_BACKUP" = "1" ]; then
+    warn "Xóa ${#selected[@]} file APK không sao lưu theo lựa chọn của bạn."
+  else
+    local to_input="$OPT_TO"
+    if [ -z "$to_input" ]; then
+      to_input="$(custom_folder_for trash "$CURRENT_TARGET")/deleted-$(now_stamp)"; to_input="${to_input#/}"
+      local suffix=1 base_input="$to_input"
+      while [ -e "$DOWNLOAD_ROOT/$to_input" ]; do to_input="$base_input-$suffix"; suffix=$((suffix+1)); done
+    fi
+    local saved_yes="$ASSUME_YES"; ASSUME_YES=1
+    resolve_download_dir "$to_input" 1 || { ASSUME_YES="$saved_yes"; return 1; }
+    ASSUME_YES="$saved_yes"
+    backup_display="$(download_display "$DL_REL")"
+    say "Sao lưu ${#selected[@]} file trước khi xóa vào $backup_display ..."
+    for idx in "${selected[@]}"; do
+      if ! scan_backup_one "$idx" "$DL_ABS/${SCAN_BACKUP_RELS[$idx]}"; then
+        err "Sao lưu trước khi xóa có lỗi, dừng lại và chưa xóa file nào. Bản sao lưu dở dang (nếu có) ở $backup_display"
+        log_op "scan-apk" "toàn bộ bộ nhớ" "${#selected[@]} file; lỗi sao lưu ${SCAN_DISPLAY[$idx]}" "fail"
+        return 1
+      fi
+    done
+    say "Sao lưu trước khi xóa đã xong: $backup_display"
+  fi
+  local ok=0 fail=0 path="" backend=""
+  for idx in "${selected[@]}"; do
+    path="${SCAN_PATHS[$idx]}"; backend="${SCAN_BACKENDS[$idx]}"
+    if [ "$backend" = "adb" ]; then
+      "$ADB_BIN" shell "rm -f $(shq "$path")" >/dev/null 2>&1
+      if "$ADB_BIN" shell "test ! -e $(shq "$path")" >/dev/null 2>&1; then
+        say "Đã xóa: ${SCAN_DISPLAY[$idx]}"; ok=$((ok+1)); log_op "scan-apk" "toàn bộ bộ nhớ" "${SCAN_DISPLAY[$idx]}" "ok"
+      else
+        err "Xóa thất bại: ${SCAN_DISPLAY[$idx]}"; fail=$((fail+1)); log_op "scan-apk" "toàn bộ bộ nhớ" "${SCAN_DISPLAY[$idx]}" "fail"
+      fi
+    else
+      rm -f "$path" 2>/dev/null
+      if [ ! -e "$path" ]; then
+        say "Đã xóa: ${SCAN_DISPLAY[$idx]}"; ok=$((ok+1)); log_op "scan-apk" "toàn bộ bộ nhớ" "${SCAN_DISPLAY[$idx]}" "ok"
+      else
+        err "Xóa thất bại: ${SCAN_DISPLAY[$idx]}"; fail=$((fail+1)); log_op "scan-apk" "toàn bộ bộ nhớ" "${SCAN_DISPLAY[$idx]}" "fail"
+      fi
+    fi
+  done
+  if [ -n "$backup_display" ]; then
+    say "Kết quả xóa từ danh sách quét: thành công $ok/${#selected[@]} file, lỗi $fail. Bản sao lưu: $backup_display"
+  else
+    say "Kết quả xóa từ danh sách quét: thành công $ok/${#selected[@]} file, lỗi $fail (không sao lưu)."
+  fi
+  if [ -n "$SCAN_REPORT_EXPORTED" ] && [ -f "$SCAN_REPORT_EXPORTED" ]; then
+    printf '\nKết quả xóa sau khi quét: thành công %s/%s file, lỗi %s. Sao lưu: %s\n' "$ok" "${#selected[@]}" "$fail" "${backup_display:-không sao lưu}" >> "$SCAN_REPORT_EXPORTED" 2>/dev/null || true
+  fi
+  [ "$fail" -eq 0 ]
+}
+
+cmd_scan_apk() {
+  parse_opts "$@" || return 1
+  [ "${#POS[@]}" -eq 0 ] || { err "Cách dùng: adata scan-apk [--bundles] [--max-depth <1-64>] [--show-installed] [--export-to <thư-mục-con-của-Download>|--no-export] [--delete [--select 1,3,5-7|--all] [--yes] [--no-backup] [--to <thư-mục-con-sao-lưu>]]"; return 1; }
+  if [ "$OPT_ALL" = "1" ] && [ -n "$OPT_SELECT" ]; then err "Chỉ chọn một trong hai: --all hoặc --select <danh-sách-số>."; return 1; fi
+  if [ "$OPT_ALL" = "1" ] && [ "$OPT_DELETE" != "1" ]; then err "--all chỉ dùng cùng --delete; lệnh scan-apk mặc định đã quét toàn bộ nơi đọc được."; return 1; fi
+  [ -n "$OPT_SELECT" ] && OPT_DELETE=1
+  SCAN_MAX_DEPTH="${OPT_MAX_DEPTH:-32}"
+  case "$SCAN_MAX_DEPTH" in ''|*[!0-9]*) err "--max-depth phải là số nguyên 1-64."; return 1 ;; esac
+  if [ "$SCAN_MAX_DEPTH" -lt 1 ] || [ "$SCAN_MAX_DEPTH" -gt 64 ]; then err "--max-depth phải trong khoảng 1-64."; return 1; fi
+
+  SCAN_PATHS=(); SCAN_DISPLAY=(); SCAN_BACKUP_RELS=(); SCAN_BACKENDS=(); SCAN_SOURCES=(); SCAN_SIZES=()
+  SCAN_SCANNED_SOURCES=(); SCAN_INACCESSIBLE=(); SCAN_SKIPPED_BACKUPS=0; SCAN_TRUNCATED=0; SCAN_REPORT_EXPORTED=""
+  SCAN_SEEN=(); INSTALLED_PATHS=(); INSTALLED_PACKAGES=()
+  ensure_dirs || true
+
+  local adb_ready=0
+  if [ "$BACKEND_MODE" != "direct" ] && adb_available; then
+    adb_connected || cmd_adb_connect >/dev/null 2>&1 || true
+    adb_connected && adb_ready=1
+  fi
+
+  say "Đang quét toàn bộ nơi chứa APK (tối đa $SCAN_MAX_DEPTH cấp, tối đa 5000 file một lần)..."
+  scan_collect_direct "$SDCARD_ROOT" "Bộ nhớ dùng chung /sdcard" "sdcard"
+  case "$ANDROID_ROOT" in
+    "$SDCARD_ROOT"|"$SDCARD_ROOT"/*) ;;
+    *) scan_collect_direct "$ANDROID_ROOT" "Thư mục Android tùy chỉnh" "android" ;;
+  esac
+  if [ "$adb_ready" = "1" ]; then
+    scan_collect_adb "$ANDROID_ROOT/data" "Android/data"
+    scan_collect_adb "$ANDROID_ROOT/obb" "Android/obb"
+    scan_collect_adb "$ANDROID_ROOT/media" "Android/media"
+  else
+    SCAN_INACCESSIBLE+=("Android/data: chưa quét được vì ADB không dây chưa kết nối và Android chặn Termux đọc trực tiếp; chạy mục 3/4 rồi quét lại")
+    SCAN_INACCESSIBLE+=("Android/obb: chưa quét được vì ADB không dây chưa kết nối và Android chặn Termux đọc trực tiếp; chạy mục 3/4 rồi quét lại")
+    scan_collect_direct "$ANDROID_ROOT/media" "Android/media" "none"
+  fi
+  case "$HOME" in
+    "$SDCARD_ROOT"|"$SDCARD_ROOT"/*) ;;
+    *) scan_collect_direct "$HOME" "Thư mục Termux" "home" ;;
+  esac
+  if [ -d "$STORAGE_ROOT" ]; then
+    local vol="" vol_name=""
+    for vol in "$STORAGE_ROOT"/*; do
+      [ -d "$vol" ] || continue
+      vol_name="$(basename "$vol")"
+      case "$vol_name" in emulated|self) continue ;; esac
+      if ls "$vol" >/dev/null 2>&1; then
+        scan_collect_direct "$vol" "Thẻ nhớ/volume $vol_name" "none"
+      elif [ "$adb_ready" = "1" ]; then
+        scan_collect_adb "$vol" "Thẻ nhớ/volume $vol_name"
+      else
+        SCAN_INACCESSIBLE+=("Thẻ nhớ/volume $vol_name: Termux không đọc trực tiếp được và ADB chưa kết nối ($vol)")
+      fi
+    done
+  fi
+  scan_collect_installed
+  scan_sort_entries
+
+  local report_tmp="$CACHE_DIR/apk-scan-report-$$.txt"
+  scan_write_report "$report_tmp"
+  cat "$report_tmp"
+  if [ "$OPT_NO_EXPORT" != "1" ]; then
+    local export_input="${OPT_EXPORT_TO:-Android/logs}"
+    local saved_yes="$ASSUME_YES"; ASSUME_YES=1
+    if resolve_download_dir "$export_input" 1; then
+      local report_name="apk-scan-$(now_stamp).txt" suffix=1
+      while [ -e "$DL_ABS/$report_name" ]; do report_name="apk-scan-$(now_stamp)-$suffix.txt"; suffix=$((suffix+1)); done
+      if cp "$report_tmp" "$DL_ABS/$report_name" 2>/dev/null; then
+        SCAN_REPORT_EXPORTED="$DL_ABS/$report_name"
+        say "Báo cáo quét đã xuất: $(download_display "${DL_REL:+$DL_REL/}$report_name")"
+      else
+        warn "Không xuất được báo cáo quét vào $(download_display "$DL_REL")."
+      fi
+    else
+      warn "Không xuất được báo cáo quét; kết quả trên màn hình vẫn đầy đủ trong phạm vi đã quét."
+    fi
+    ASSUME_YES="$saved_yes"
+  fi
+  rm -f "$report_tmp"
+  log_op "scan-apk" "toàn bộ bộ nhớ" "${#SCAN_PATHS[@]} file, ${#INSTALLED_PATHS[@]} app đã cài, ${#SCAN_INACCESSIBLE[@]} nguồn chưa đầy đủ" "ok"
+
+  if [ "$OPT_DELETE" != "1" ]; then
+    [ "${#SCAN_PATHS[@]}" -gt 0 ] && say "Muốn xóa từ danh sách này: chạy lại với --delete --select 1,3,5-7, hoặc vào menu 12 -> 4."
+    return 0
+  fi
+  [ "${#SCAN_PATHS[@]}" -gt 0 ] || { say "Không có file APK nào trong danh sách quét để xóa."; return 0; }
+
+  local -a chosen_idx=() selected_idx=()
+  local spec="" selected_text="" idx="" already=0 existing_idx="" i=1
+  if [ "$OPT_ALL" = "1" ]; then
+    while [ "$i" -le "${#SCAN_PATHS[@]}" ]; do chosen_idx+=("$i"); i=$((i+1)); done
+  else
+    spec="$OPT_SELECT"
+    if [ -z "$spec" ]; then
+      if [ "$ASSUME_YES" = "1" ]; then
+        err "Khi dùng --delete --yes phải chỉ rõ --all hoặc --select 1,3,5-7; chưa xóa file nào."
+        return 1
+      fi
+      prompt_line "Chọn APK cần xóa từ danh sách quét (ví dụ 1,3,5-7; a = tất cả; 0 = không xóa)" spec "0"
+      case "$spec" in
+        ''|0) say "Đã quét xong, không xóa file nào."; return 0 ;;
+        a|A|all|ALL)
+          while [ "$i" -le "${#SCAN_PATHS[@]}" ]; do chosen_idx+=("$i"); i=$((i+1)); done
+          spec="" ;;
+      esac
+    fi
+    if [ -n "$spec" ]; then
+      spec="$(printf '%s' "$spec" | tr -d '[:space:]')"
+      selected_text="$(parse_selection "$spec" "${#SCAN_PATHS[@]}")" || { err "Danh sách chọn không hợp lệ: '$spec'. Dùng dạng 1,3,5-7 trong phạm vi 1-${#SCAN_PATHS[@]}; chưa xóa file nào."; return 1; }
+      while IFS= read -r idx; do
+        [ -n "$idx" ] || continue
+        already=0
+        for existing_idx in "${chosen_idx[@]}"; do [ "$existing_idx" = "$idx" ] && already=1; done
+        [ "$already" = "1" ] || chosen_idx+=("$idx")
+      done <<EOF
+$selected_text
+EOF
+    fi
+  fi
+  [ "${#chosen_idx[@]}" -gt 0 ] || { err "Chưa chọn file APK nào hợp lệ; chưa xóa file nào."; return 1; }
+  for idx in "${chosen_idx[@]}"; do selected_idx+=("$((idx-1))"); done
+  if [ "$OPT_DRY_RUN" = "1" ]; then
+    say "Chế độ --dry-run: sẽ chọn ${#selected_idx[@]} file sau đây, nhưng chưa xóa file nào:"
+    for idx in "${selected_idx[@]}"; do say "  - ${SCAN_DISPLAY[$idx]}"; done
+    return 0
+  fi
+  scan_delete_selected "${selected_idx[@]}"
+}
+
 # --- Trạng thái / chẩn đoán ---
 cmd_status() {
   parse_opts "$@" || return 1
@@ -2488,7 +3004,10 @@ Cách dùng:
                              Xóa một hoặc nhiều file/thư mục trong một lần
   adata rm-apk <thư-mục-Android> [thư-mục-con] [--recursive]
                [--select 1,3,5-7 | --all] [--dry-run]
-                             Quét và xóa nhiều file .apk cùng lúc
+                             Quét và xóa nhiều file .apk trong một thư mục
+  adata scan-apk [--bundles] [--show-installed]
+                 [--delete [--select 1,3,5-7 | --all]]
+                             Quét toàn bộ nơi chứa APK và xuất báo cáo
   adata update [--check] [--yes] [--force]
                              Kiểm tra/cập nhật bản mới từ GitHub (không hạ cấp)
   adata config [show]        Xem thiết lập thư mục tùy chỉnh
@@ -2507,6 +3026,18 @@ Ví dụ:
   adata rm-apk data/com.example.app files --dry-run
   adata rm-apk data/com.example.app files --select 1,3,5-7
   adata rm-apk obb/com.example.app --recursive --all --yes
+  adata scan-apk
+  adata scan-apk --bundles --show-installed
+  adata scan-apk --delete --select 1,3,5-7
+
+Quét toàn bộ nơi chứa APK:
+  scan-apk quét /sdcard (Download, Documents, DCIM, Android/...),
+  Android/data|obb|media qua ADB nếu đã kết nối, thư mục Termux,
+  thẻ nhớ/volume ngoài trong /storage và APK của app đã cài qua
+  pm list packages -f. Kết quả gom theo thư mục, ghi rõ nguồn chưa
+  quét được, xuất báo cáo vào Download/Android/logs/ và có thể chọn
+  xóa nhiều file ngay từ danh sách. APK app đã cài chỉ liệt kê,
+  không xóa. Tối đa 5000 file một lần quét, xóa tối đa 1000 file.
 
 Xóa nhiều APK:
   Mặc định chỉ quét cấp thư mục đã chọn; thêm --recursive để quét thư mục con.
@@ -2539,7 +3070,13 @@ Cờ chung:
   --recursive      Quét thư mục con khi dùng rm-apk
   --select <số>    Chọn APK theo số/dải, ví dụ 1,3,5-7 (rm-apk)
   --all            Chọn tất cả APK tìm thấy (rm-apk)
-  --dry-run        Chỉ liệt kê APK sẽ chọn, không xóa (rm-apk)
+  --dry-run        Chỉ liệt kê APK sẽ chọn, không xóa (rm-apk/scan-apk)
+  --delete         Sau khi quét toàn bộ thì chọn xóa (scan-apk)
+  --bundles        Gồm cả .apks/.xapk/.apkm khi quét toàn bộ
+  --show-installed Liệt kê từng APK của app đã cài (scan-apk)
+  --export-to <thư-mục>  Thư mục con của Download để xuất báo cáo quét
+  --no-export      Không xuất báo cáo quét ra Download
+  --max-depth <n>  Độ sâu quét toàn bộ, 1-64 (mặc định 32)
 
 Giới hạn thật: từ Android 11, Termux thường không đọc trực tiếp được
 Android/data/<package> hoặc Android/obb/<package> của app khác. adata dùng
@@ -2564,6 +3101,8 @@ print_guide() {
    nhập c để đặt thư mục đang xem làm thư mục làm việc.
 7. Xóa nhiều file APK cùng lúc ở mục 12 -> 3: chọn thư mục con, chọn quét
    đệ quy hay chỉ cấp hiện tại, rồi chọn số/dải hoặc a để chọn tất cả.
+8. Quét toàn bộ nơi chứa APK ở mục 12 -> 4: xem danh sách gom theo thư mục,
+   báo cáo xuất ra Download/Android/logs/, rồi chọn số/dải để xóa hoặc 0.
 Mọi thao tác phía Download đều chọn được thư mục con nhiều cấp, ví dụ
 Download/Game/Save/2026, không chỉ gốc Download.
 
@@ -2923,6 +3462,7 @@ menu_modify() {
   say "1. Đổi tên / di chuyển"
   say "2. Xóa một hoặc nhiều file/thư mục (nhập từng đường dẫn, có sao lưu trước)"
   say "3. Xóa nhiều file APK cùng lúc (quét, chọn theo số/dải/tất cả, có sao lưu trước)"
+  say "4. Quét toàn bộ nơi chứa APK (bộ nhớ dùng chung, Android/data|obb|media, Termux, thẻ nhớ, app đã cài)"
   say "0. Quay lại"
   local choice=""
   prompt_line "Chọn" choice "0"
@@ -2953,6 +3493,14 @@ menu_modify() {
         ASSUME_YES=0 cmd_rm_apk "$(target_arg)" --recursive -- "$subdir"
       else
         ASSUME_YES=0 cmd_rm_apk "$(target_arg)" -- "$subdir"
+      fi ;;
+    4)
+      local bundles=""
+      prompt_line "Loại file (Enter = chỉ .apk, b = gồm cả .apks/.xapk/.apkm)" bundles ""
+      if [ "$bundles" = "b" ] || [ "$bundles" = "B" ]; then
+        ASSUME_YES=0 cmd_scan_apk --bundles --delete
+      else
+        ASSUME_YES=0 cmd_scan_apk --delete
       fi ;;
     *) return 0 ;;
   esac
@@ -3076,7 +3624,7 @@ menu_main() {
     say "9. Sao lưu toàn bộ thư mục làm việc"
     say "10. Khôi phục từ bản sao lưu"
     say "11. Theo dõi thư mục, tự copy file mới ra thư mục con của Download"
-    say "12. Đổi tên / di chuyển / xóa (có xác nhận, có sao lưu trước)"
+    say "12. Đổi tên / di chuyển / xóa / quét toàn bộ APK (có xác nhận, có sao lưu trước)"
     say "13. Cài đặt (thư mục con của Download cho từng thao tác, lịch sử)"
     say "14. Xem lịch sử thao tác và log chẩn đoán"
     say "15. Hướng dẫn sử dụng và xử lý lỗi thường gặp"
@@ -3166,6 +3714,7 @@ main() {
     mv|rename) shift; cmd_mv "$@" ;;
     rm|delete) shift; cmd_rm "$@" ;;
     rm-apk|rm-apks|delete-apk) shift; cmd_rm_apk "$@" ;;
+    scan-apk|apk-scan|find-apk) shift; cmd_scan_apk "$@" ;;
     install) cmd_install_self ;;
     update|check-update) shift; cmd_update "$@" ;;
     config) shift; cmd_config "$@" ;;

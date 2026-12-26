@@ -93,6 +93,11 @@ case "$cmd" in
     shift
     # Ghép các tham số thành một lệnh shell như adb thật.
     joined="$*"
+    if [ "$joined" = "pm list packages -f" ]; then
+      echo "package:/data/app/com.example.app/base.apk=com.example.app"
+      echo "package:/system/app/Settings/Settings.apk=com.android.settings"
+      exit 0
+    fi
     bash -c "$joined" ;;
   pull)
     src="${2:-}"; dst="${3:-}"
@@ -112,9 +117,10 @@ run() { bash "$ADATA" "$@"; }
 OUT="$TMP/out.txt"
 
 # ---------- Cơ bản ----------
-run --version > "$OUT" 2>&1; check "--version in 1.6.0" contains "$OUT" "adata 1.6.0"
+run --version > "$OUT" 2>&1; check "--version in 1.7.0" contains "$OUT" "adata 1.7.0"
 run --help > "$OUT" 2>&1; check "--help có pull --to thư mục con" contains "$OUT" "--to Game/Save/2026"
 check "--help có rm-apk xóa nhiều APK" contains "$OUT" "adata rm-apk"
+check "--help có scan-apk quét toàn bộ" contains "$OUT" "adata scan-apk"
 check_not "thư mục Android chứa .. bị từ chối" run pull "../etc" files/save.dat --to X --yes
 check_not "đường dẫn tuyệt đối ngoài Android bị từ chối" run list "/etc"
 run status "$PKG" > "$OUT" 2>&1
@@ -310,6 +316,56 @@ check_not "rm-apk vượt 1000 APK bị chặn" run rm-apk "$PKG" files/cap-apks
 check "rm-apk vượt giới hạn chưa xóa file nào" test -f "$ADATA_ANDROID_ROOT/data/$PKG/files/cap-apks/1.apk"
 rm -rf "$ADATA_ANDROID_ROOT/data/$PKG/files/cap-apks"  # tránh làm chậm các test backup/pull toàn bộ package phía sau
 
+# Quét toàn bộ nơi chứa APK: bộ nhớ dùng chung, media trực tiếp, Termux, thẻ nhớ;
+# data/obb chưa quét được khi chưa có ADB; bỏ qua backup deleted-* và bundle mặc định.
+SCAN_SD="$TMP/scan-sdcard"; SCAN_STORAGE="$TMP/scan-storage"
+mkdir -p "$SCAN_SD/Download/Android/logs/deleted-old" "$SCAN_SD/Documents" \
+  "$SCAN_SD/Android/data/$PKG/files" "$SCAN_SD/Android/obb/$PKG" \
+  "$SCAN_SD/Android/media/$PKG" "$SCAN_SD/Android/Custom" \
+  "$SCAN_STORAGE/1234-ABCD" "$SCAN_STORAGE/emulated/0"
+printf 'scan-a' > "$SCAN_SD/Download/a.apk"
+printf 'scan-b' > "$SCAN_SD/Documents/b.APK"
+printf 'scan-c' > "$SCAN_SD/Android/data/$PKG/files/c.apk"
+printf 'scan-d' > "$SCAN_SD/Android/obb/$PKG/d.apk"
+printf 'scan-e' > "$SCAN_SD/Android/media/$PKG/e.apk"
+printf 'scan-f' > "$SCAN_SD/Android/Custom/f.apk"
+printf 'scan-old' > "$SCAN_SD/Download/Android/logs/deleted-old/old.apk"
+printf 'scan-bundle' > "$SCAN_SD/Download/bundle.apks"
+printf 'scan-home' > "$HOME/home-scan.apk"
+printf 'scan-ext' > "$SCAN_STORAGE/1234-ABCD/ext.apk"
+printf 'scan-dup' > "$SCAN_STORAGE/emulated/0/dup.apk"
+env ADATA_BACKEND=direct ADATA_SDCARD_ROOT="$SCAN_SD" ADATA_ANDROID_ROOT="$SCAN_SD/Android" \
+  ADATA_DOWNLOAD_ROOT="$SCAN_SD/Download" ADATA_STORAGE_ROOT="$SCAN_STORAGE" \
+  bash "$ADATA" scan-apk > "$OUT" 2>&1
+check "scan-apk thấy APK trong Download" contains "$OUT" "Download/a.apk"
+check "scan-apk thấy APK trong Documents" contains "$OUT" "Documents/b.APK"
+check "scan-apk thấy APK thư mục Android tùy chỉnh" contains "$OUT" "Android/Custom/f.apk"
+check "scan-apk thấy APK Android/media trực tiếp" contains "$OUT" "Android/media/$PKG/e.apk"
+check "scan-apk thấy APK trong Termux home" contains "$OUT" "~/home-scan.apk"
+check "scan-apk thấy APK thẻ nhớ ngoài" contains "$OUT" "storage/1234-ABCD/ext.apk"
+check_not "scan-apk không trùng volume emulated" contains "$OUT" "dup.apk"
+check_not "scan-apk bỏ qua backup deleted-*" contains "$OUT" "old.apk"
+check_not "scan-apk mặc định không gồm bundle .apks" contains "$OUT" "bundle.apks"
+check "scan-apk báo Android/data chưa quét được khi chưa ADB" contains "$OUT" "Android/data: chưa quét được"
+check "scan-apk báo Android/obb chưa quét được khi chưa ADB" contains "$OUT" "Android/obb: chưa quét được"
+check "scan-apk xuất báo cáo ra Download/Android/logs" bash -c "ls '$SCAN_SD/Download/Android/logs'/apk-scan-*.txt >/dev/null 2>&1"
+env ADATA_BACKEND=direct ADATA_SDCARD_ROOT="$SCAN_SD" ADATA_ANDROID_ROOT="$SCAN_SD/Android" \
+  ADATA_DOWNLOAD_ROOT="$SCAN_SD/Download" ADATA_STORAGE_ROOT="$SCAN_STORAGE" \
+  bash "$ADATA" scan-apk --bundles --no-export > "$OUT" 2>&1
+check "scan-apk --bundles gồm .apks" contains "$OUT" "Download/bundle.apks"
+rm -f "$HOME/home-scan.apk"
+# Xóa từ danh sách quét toàn bộ, sao lưu giữ nơi chứa
+SCAN_DEL_SD="$TMP/scan-delete-sdcard"; SCAN_DEL_HOME="$TMP/scan-delete-home"
+mkdir -p "$SCAN_DEL_SD/Download" "$SCAN_DEL_SD/Documents" "$SCAN_DEL_SD/Android" "$SCAN_DEL_HOME"
+printf 'del-x' > "$SCAN_DEL_SD/Download/x.apk"
+printf 'del-y' > "$SCAN_DEL_SD/Documents/y.apk"
+printf 'XOA\n' | env HOME="$SCAN_DEL_HOME" ADATA_BACKEND=direct ADATA_SDCARD_ROOT="$SCAN_DEL_SD" \
+  ADATA_ANDROID_ROOT="$SCAN_DEL_SD/Android" ADATA_DOWNLOAD_ROOT="$SCAN_DEL_SD/Download" \
+  ADATA_STORAGE_ROOT="$TMP/khong-co-storage" bash "$ADATA" scan-apk --delete --select 1,2 --no-export > "$OUT" 2>&1
+check "scan-apk --delete xóa APK ở Documents" bash -c "test ! -e '$SCAN_DEL_SD/Documents/y.apk'"
+check "scan-apk --delete xóa APK ở Download" bash -c "test ! -e '$SCAN_DEL_SD/Download/x.apk'"
+check "scan-apk --delete sao lưu giữ nơi chứa" bash -c "find '$SCAN_DEL_SD/Download' -path '*deleted-*/Documents/y.apk' | grep -q . && find '$SCAN_DEL_SD/Download' -path '*deleted-*/Download/x.apk' | grep -q ."
+
 # ---------- Menu smoke test ----------
 printf '15\n0\n' | run > "$OUT" 2>&1
 check "menu hiển thị mục 7 thư mục con Download" contains "$OUT" "Copy file/thư mục ra thư mục con của Download"
@@ -324,6 +380,14 @@ printf 'menu-2' > "$ADATA_ANDROID_ROOT/data/$PKG/files/menu-multi2.txt"
 printf '1\n%s\n12\n3\nfiles/menu-apk\n\na\nXOA\n12\n2\nfiles/menu-multi1.txt\nfiles/menu-multi2.txt\n\nXOA\n0\n' "$PKG" | run > "$OUT" 2>&1
 check "menu 12->3 xóa nhiều APK cùng lúc" bash -c "test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/menu-apk/a.apk' && test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/menu-apk/b.apk'"
 check "menu 12->2 xóa nhiều đường dẫn cùng lúc" bash -c "test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/menu-multi1.txt' && test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/menu-multi2.txt'"
+SCAN_MENU_SD="$TMP/scan-menu-sdcard"; SCAN_MENU_HOME="$TMP/scan-menu-home"
+mkdir -p "$SCAN_MENU_SD/Download" "$SCAN_MENU_SD/Android" "$SCAN_MENU_HOME"
+printf 'menu-scan' > "$SCAN_MENU_SD/Download/menu-scan.apk"
+printf '12\n4\n\n0\n0\n' | env HOME="$SCAN_MENU_HOME" ADATA_BACKEND=direct ADATA_SDCARD_ROOT="$SCAN_MENU_SD" \
+  ADATA_ANDROID_ROOT="$SCAN_MENU_SD/Android" ADATA_DOWNLOAD_ROOT="$SCAN_MENU_SD/Download" \
+  ADATA_STORAGE_ROOT="$TMP/khong-co-storage" bash "$ADATA" > "$OUT" 2>&1
+check "menu 12->4 quét toàn bộ nơi chứa APK" contains "$OUT" "Download/menu-scan.apk"
+check "menu 12->4 chọn 0 thì không xóa" test -f "$SCAN_MENU_SD/Download/menu-scan.apk"
 printf '5\n..\nc\n..\nc\n0\n9\n0\n' | run > "$OUT" 2>&1
 check "menu duyệt lên thư mục cha và đặt gốc Android làm thư mục làm việc" contains "$HOME/.config/adata/config" "current_target="
 check "menu sao lưu ở gốc Android bị chặn rõ ràng" contains "$OUT" "Không sao lưu toàn bộ Android"
@@ -352,16 +416,16 @@ check "push vào gốc thư mục làm việc không cần thư mục đích" co
 FAKE_HOME="$TMP/fake-home"; mkdir -p "$FAKE_HOME"
 HOME="$FAKE_HOME" bash "$ROOT_DIR/install.sh" > "$OUT" 2>&1
 check "install.sh cài vào ~/.local/bin/adata" test -x "$FAKE_HOME/.local/bin/adata"
-check "install.sh đọc lại APP_VERSION" contains "$OUT" "Đã cài adata 1.6.0"
+check "install.sh đọc lại APP_VERSION" contains "$OUT" "Đã cài adata 1.7.0"
 check "install.sh nhắc hash -r" contains "$OUT" "hash -r"
 HOME="$FAKE_HOME" bash "$FAKE_HOME/.local/bin/adata" --version > "$OUT" 2>&1
-check "bản đã cài chạy --version" contains "$OUT" "adata 1.6.0"
+check "bản đã cài chạy --version" contains "$OUT" "adata 1.7.0"
 # install.sh qua curl pipe: không có adata.sh cạnh nó thì tải từ URL (mock bằng file://)
 FAKE_HOME2="$TMP/fake-home2"; mkdir -p "$FAKE_HOME2"
 HOME="$FAKE_HOME2" ADATA_INSTALL_URL="file://$ROOT_DIR/adata.sh" bash -s < "$ROOT_DIR/install.sh" > "$OUT" 2>&1
 check "install.sh qua pipe tải adata.sh từ URL rồi cài" test -x "$FAKE_HOME2/.local/bin/adata"
-check "install.sh qua pipe đúng phiên bản" contains "$OUT" "Đã cài adata 1.6.0"
-check "VERSION khớp APP_VERSION" contains "$ROOT_DIR/VERSION" "1.6.0"
+check "install.sh qua pipe đúng phiên bản" contains "$OUT" "Đã cài adata 1.7.0"
+check "VERSION khớp APP_VERSION" contains "$ROOT_DIR/VERSION" "1.7.0"
 
 # ---------- Backend ADB (mock) ----------
 export ADATA_BACKEND=adb
@@ -401,6 +465,20 @@ printf 'adb-apk-y' > "$ADATA_ANDROID_ROOT/data/$PKG/files/adb-apk/y.apk"
 run rm-apk "$PKG" files/adb-apk --all --yes > "$OUT" 2>&1
 check "rm-apk nhiều file qua ADB" bash -c "test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/adb-apk/x.apk' && test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/adb-apk/y.apk'"
 check "rm-apk qua ADB sao lưu trước khi xóa" bash -c "find '$ADATA_DOWNLOAD_ROOT/Android/data/$PKG' -path '*deleted-*/files/adb-apk/x.apk' | grep -q ."
+SCAN_ADB_SD="$TMP/scan-adb-sdcard"
+mkdir -p "$SCAN_ADB_SD/Download" "$SCAN_ADB_SD/Android/data/$PKG/files" \
+  "$SCAN_ADB_SD/Android/obb/$PKG" "$SCAN_ADB_SD/Android/media/$PKG"
+printf 'adb-scan-data' > "$SCAN_ADB_SD/Android/data/$PKG/files/adb-scan.apk"
+printf 'adb-scan-obb' > "$SCAN_ADB_SD/Android/obb/$PKG/adb-scan.apk"
+printf 'adb-scan-media' > "$SCAN_ADB_SD/Android/media/$PKG/adb-scan.apk"
+env ADATA_SDCARD_ROOT="$SCAN_ADB_SD" ADATA_ANDROID_ROOT="$SCAN_ADB_SD/Android" \
+  ADATA_DOWNLOAD_ROOT="$SCAN_ADB_SD/Download" ADATA_STORAGE_ROOT="$TMP/khong-co-storage" \
+  bash "$ADATA" scan-apk --show-installed --no-export > "$OUT" 2>&1
+check "scan-apk qua ADB thấy Android/data" contains "$OUT" "Android/data/$PKG/files/adb-scan.apk"
+check "scan-apk qua ADB thấy Android/obb" contains "$OUT" "Android/obb/$PKG/adb-scan.apk"
+check "scan-apk qua ADB thấy Android/media" contains "$OUT" "Android/media/$PKG/adb-scan.apk"
+check "scan-apk liệt kê APK app đã cài qua pm" contains "$OUT" "com.example.app: /data/app/com.example.app/base.apk"
+check "scan-apk gom app hệ thống đã cài" contains "$OUT" "/system/app (app hệ thống): 1 package"
 # mDNS discovery: xóa trạng thái kết nối + địa chỉ đã lưu, bật MOCK_MDNS
 rm -f "$MOCK_ADB_STATE/connected" "$HOME/.config/adata/adb_address"
 MOCK_MDNS=1 run adb-connect > "$OUT" 2>&1
@@ -417,23 +495,23 @@ check "thiếu adb gợi ý pkg install android-tools" contains "$OUT" "pkg inst
 
 # ---------- Cập nhật bản mới (mock GitHub bằng file://) ----------
 UPD_DIR="$TMP/update-mock"; mkdir -p "$UPD_DIR"
-printf '1.7.0\n' > "$UPD_DIR/VERSION"
-sed 's/^APP_VERSION="1.6.0"/APP_VERSION="1.7.0"/' "$ADATA" > "$UPD_DIR/adata.sh"
+printf '1.8.0\n' > "$UPD_DIR/VERSION"
+sed 's/^APP_VERSION="1.7.0"/APP_VERSION="1.8.0"/' "$ADATA" > "$UPD_DIR/adata.sh"
 cp "$ADATA" "$UPD_DIR/adata-installed"
 export ADATA_UPDATE_VERSION_URL="file://$UPD_DIR/VERSION"
 export ADATA_UPDATE_SCRIPT_URL="file://$UPD_DIR/adata.sh"
 export ADATA_SELF_PATH="$UPD_DIR/adata-installed"
 run update --check > "$OUT" 2>&1; UPD_RC=$?
 check "update --check báo có bản mới (mã thoát 10)" test "$UPD_RC" = "10"
-check "update --check hiện phiên bản mới" contains "$OUT" "Có bản mới: adata 1.7.0"
+check "update --check hiện phiên bản mới" contains "$OUT" "Có bản mới: adata 1.8.0"
 run update --yes > "$OUT" 2>&1
-check "update --yes cập nhật thành công" contains "$OUT" "Đã cập nhật adata 1.6.0 -> 1.7.0"
-check "file đã cập nhật đúng APP_VERSION mới" contains "$UPD_DIR/adata-installed" 'APP_VERSION="1.7.0"'
-check "bản cũ được sao lưu" test -f "$HOME/.cache/adata/adata-1.6.0.bak"
+check "update --yes cập nhật thành công" contains "$OUT" "Đã cập nhật adata 1.7.0 -> 1.8.0"
+check "file đã cập nhật đúng APP_VERSION mới" contains "$UPD_DIR/adata-installed" 'APP_VERSION="1.8.0"'
+check "bản cũ được sao lưu" test -f "$HOME/.cache/adata/adata-1.7.0.bak"
 printf '1.0.0\n' > "$UPD_DIR/VERSION"
 run update --yes > "$OUT" 2>&1
 check "không hạ cấp khi GitHub cũ hơn" contains "$OUT" "Không cập nhật, không hạ cấp"
-check "file giữ nguyên sau khi từ chối hạ cấp" contains "$UPD_DIR/adata-installed" 'APP_VERSION="1.7.0"'
+check "file giữ nguyên sau khi từ chối hạ cấp" contains "$UPD_DIR/adata-installed" 'APP_VERSION="1.8.0"'
 printf '1.4.0\n' > "$UPD_DIR/VERSION"
 run update --check > "$OUT" 2>&1; UPD_RC=$?
 check "update --check khi đã mới nhất (mã thoát 0)" test "$UPD_RC" = "0"

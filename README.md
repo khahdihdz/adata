@@ -150,7 +150,7 @@ Bộ chọn thư mục con dùng chung cho phép: liệt kê theo số (phân tr
 9. Sao lưu toàn bộ thư mục làm việc
 10. Khôi phục từ bản sao lưu
 11. Theo dõi thư mục, tự copy file mới ra thư mục con của Download
-12. Đổi tên / di chuyển / xóa (có xác nhận, có sao lưu trước)
+12. Đổi tên / di chuyển / xóa / quét toàn bộ APK (có xác nhận, có sao lưu trước)
 13. Cài đặt (thư mục con của Download cho từng thao tác, lịch sử)
 14. Xem lịch sử thao tác và log chẩn đoán
 15. Hướng dẫn sử dụng và xử lý lỗi thường gặp
@@ -177,6 +177,7 @@ adata watch <thư-mục-Android> [thư-mục-con] [--to <thư-mục-con-của-Do
 adata mv <thư-mục-Android> <cũ> <mới>
 adata rm <thư-mục-Android> <đường-dẫn-1> [đường-dẫn-2 ...]
 adata rm-apk <thư-mục-Android> [thư-mục-con] [--recursive] [--select 1,3,5-7 | --all] [--dry-run]
+adata scan-apk [--bundles] [--show-installed] [--delete [--select 1,3,5-7 | --all]]
 adata install
 adata --help
 adata --version
@@ -217,7 +218,29 @@ adata rm-apk data/com.example.app files --select 1,3,5-7
 
 # Quét đệ quy và xóa tất cả APK trong Android/obb/com.example.app
 adata rm-apk obb/com.example.app --recursive --all --yes
+
+# Quét toàn bộ nơi chứa APK, gom theo thư mục và xuất báo cáo
+adata scan-apk
+
+# Quét toàn bộ, gồm cả gói .apks/.xapk/.apkm và liệt kê app đã cài
+adata scan-apk --bundles --show-installed
+
+# Quét toàn bộ rồi xóa các file số 1, 3 và 5-7 trong danh sách quét
+adata scan-apk --delete --select 1,3,5-7
 ```
+
+### Quét toàn bộ những nơi có chứa APK
+
+Trong menu, vào **12 → 4**. Lệnh tương đương là `adata scan-apk`. Phạm vi quét gồm:
+
+- Toàn bộ bộ nhớ dùng chung `/sdcard`: `Download`, `Documents`, `DCIM`, `Pictures`, `Movies`, `Music`, `Android/...` và các thư mục khác.
+- `Android/data`, `Android/obb`, `Android/media` qua ADB không dây nếu đã kết nối. Nếu ADB chưa kết nối, báo cáo ghi rõ `Android/data`/`Android/obb` **chưa quét được** thay vì báo thiếu file; `Android/media` vẫn thử quét trực tiếp.
+- Thư mục Termux `$HOME` và các volume/thẻ nhớ ngoài trong `/storage` (bỏ qua `emulated`/`self` để không trùng `/sdcard`).
+- APK của app đã cài qua `pm list packages -f` khi có ADB: gom theo `/data/app`, `/system/app`, `/product/app`... và chỉ liệt kê nơi chứa, **không xóa** bằng `scan-apk`. Thêm `--show-installed` để xem từng package/đường dẫn trên màn hình.
+
+Kết quả gom theo thư mục chứa file, mỗi thư mục có số file và tổng dung lượng; từng file được đánh số toàn cục để chọn xóa theo dạng `1,3,5-7` hoặc `a`/`--all`. Báo cáo tự xuất vào `Download/Android/logs/apk-scan-<ngày-giờ>.txt` (đổi bằng `--export-to <thư-mục-con>`, tắt bằng `--no-export`) và luôn kèm danh sách đầy đủ APK của app đã cài. File trong thư mục sao lưu `deleted-*` của chính `adata` được bỏ qua để tránh xóa nhầm bản sao lưu.
+
+Giới hạn: độ sâu mặc định 32 cấp (`--max-depth 1-64`), tối đa **5000 file** một lần quét và xóa tối đa **1000 file** một lần; nếu chạm giới hạn quét, báo cáo cảnh báo danh sách chưa đầy đủ. Mặc định chỉ quét `.apk`; thêm `--bundles` để gồm `.apks/.xapk/.apkm`. Khi xóa từ danh sách quét, toàn bộ file đã chọn được sao lưu chung vào một thư mục `deleted-*` trong `Download`, giữ đường dẫn tương đối theo nơi chứa, đối chiếu dung lượng/SHA-256 rồi mới xóa, trừ khi dùng `--no-backup`.
 
 ### Xóa nhiều file APK cùng lúc
 
@@ -234,7 +257,7 @@ Giới hạn và cách bảo vệ dữ liệu:
 - Trước khi xóa, tất cả file đã chọn được sao lưu vào **một** thư mục `deleted-<ngày-giờ>` trong `Download`, giữ nguyên cấu trúc đường dẫn tương đối để file trùng tên không đè nhau và vẫn đối chiếu dung lượng/SHA-256 từng file. Nếu sao lưu lỗi, script dừng và chưa xóa mục nào. Chỉ khi bạn chủ động thêm `--no-backup` mới bỏ qua sao lưu.
 - Danh sách quét chỉ gồm những file backend hiện tại liệt kê được; nếu Android/ADB chặn một thư mục con, APK trong thư mục con đó sẽ không xuất hiện để chọn.
 
-Cờ chung: `--yes` (đồng ý tạo thư mục đích/xác nhận khi chạy không tương tác), `--overwrite` / `--rename` / `--skip` (xử lý file đích đã tồn tại khi pull), `--flat` (copy trải phẳng thay vì giữ cấu trúc thư mục con), `--no-sha256` (chỉ đối chiếu dung lượng), `--no-backup` (không sao lưu trước ghi đè/xóa — nguy hiểm, có cảnh báo). Riêng `rm-apk` có `--recursive`, `--select 1,3,5-7`, `--all` và `--dry-run`.
+Cờ chung: `--yes` (đồng ý tạo thư mục đích/xác nhận khi chạy không tương tác), `--overwrite` / `--rename` / `--skip` (xử lý file đích đã tồn tại khi pull), `--flat` (copy trải phẳng thay vì giữ cấu trúc thư mục con), `--no-sha256` (chỉ đối chiếu dung lượng), `--no-backup` (không sao lưu trước ghi đè/xóa — nguy hiểm, có cảnh báo). Riêng `rm-apk` có `--recursive`, `--select 1,3,5-7`, `--all` và `--dry-run`; `scan-apk` có `--delete`, `--bundles`, `--show-installed`, `--export-to`, `--no-export` và `--max-depth`.
 
 ## An toàn dữ liệu
 
@@ -285,7 +308,7 @@ rm -rf ~/.config/adata ~/.local/share/adata ~/.cache/adata
 bash tests/run_tests.sh
 ```
 
-Bộ test tự tạo thư mục `Android` gồm `data`/`obb`/`media`/thư mục tùy chỉnh + `Download` giả lập và một `adb` stub (pair/connect/mdns/devices/get-state/shell/pull/push) trong thư mục tạm, kiểm tra cả backend trực tiếp lẫn ADB, thư mục con lồng sâu, tên tiếng Việt, file trùng, xóa nhiều đường dẫn, quét/chọn/xóa nhiều APK (dry-run, chọn số, đệ quy, giới hạn 1000, chặn quét đệ quy thư mục hệ thống, sao lưu giữ cấu trúc), chặn `..`, chặn xóa/đổi tên/sao lưu/khôi phục thư mục hệ thống, watch, menu và `install.sh`. Đây là test giả lập trên máy tính, **chưa thay thế test trên điện thoại thật**.
+Bộ test tự tạo thư mục `Android` gồm `data`/`obb`/`media`/thư mục tùy chỉnh + `Download` giả lập và một `adb` stub (pair/connect/mdns/devices/get-state/shell/pull/push) trong thư mục tạm, kiểm tra cả backend trực tiếp lẫn ADB, thư mục con lồng sâu, tên tiếng Việt, file trùng, xóa nhiều đường dẫn, quét/chọn/xóa nhiều APK (dry-run, chọn số, đệ quy, giới hạn 1000, chặn quét đệ quy thư mục hệ thống, sao lưu giữ cấu trúc), quét toàn bộ nơi chứa APK (bộ nhớ dùng chung, Android/data|obb|media qua ADB, Termux, thẻ nhớ, app đã cài, xuất báo cáo, xóa từ danh sách quét), chặn `..`, chặn xóa/đổi tên/sao lưu/khôi phục thư mục hệ thống, watch, menu và `install.sh`. Đây là test giả lập trên máy tính, **chưa thay thế test trên điện thoại thật**.
 
 Checklist test trên điện thoại thật, theo thứ tự:
 
@@ -297,3 +320,4 @@ Checklist test trên điện thoại thật, theo thứ tự:
 6. Đẩy thử một file nhỏ từ thư mục con đó vào thư mục app đã chọn, kiểm tra lại bằng mục 5.
 7. Sao lưu vào một thư mục con tùy chọn và xem `backup-info.txt`.
 8. Vào mục 12 → 3 với một thư mục chứa vài file `.apk` thử: kiểm tra danh sách/dung lượng, chọn một phần theo số, xác nhận `XOA`, rồi kiểm tra file đã xóa và bản sao lưu `deleted-*` trong `Download`.
+9. Vào mục 12 → 4 để quét toàn bộ nơi chứa APK: kiểm tra các nguồn đã quét/chưa quét được, báo cáo trong `Download/Android/logs/`, rồi chọn `0` để không xóa hoặc chọn một vài file thử và xác nhận `XOA`.
