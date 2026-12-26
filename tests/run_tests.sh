@@ -112,8 +112,9 @@ run() { bash "$ADATA" "$@"; }
 OUT="$TMP/out.txt"
 
 # ---------- Cơ bản ----------
-run --version > "$OUT" 2>&1; check "--version in 1.5.0" contains "$OUT" "adata 1.5.0"
+run --version > "$OUT" 2>&1; check "--version in 1.6.0" contains "$OUT" "adata 1.6.0"
 run --help > "$OUT" 2>&1; check "--help có pull --to thư mục con" contains "$OUT" "--to Game/Save/2026"
+check "--help có rm-apk xóa nhiều APK" contains "$OUT" "adata rm-apk"
 check_not "thư mục Android chứa .. bị từ chối" run pull "../etc" files/save.dat --to X --yes
 check_not "đường dẫn tuyệt đối ngoài Android bị từ chối" run list "/etc"
 run status "$PKG" > "$OUT" 2>&1
@@ -261,12 +262,68 @@ check "rm sao lưu trước khi xóa" bash -c "find '$ADATA_DOWNLOAD_ROOT/Androi
 printf 'sai\n' | run rm "$PKG" files/save.dat > "$OUT" 2>&1
 check "rm xác nhận sai thì không xóa" test -f "$ADATA_ANDROID_ROOT/data/$PKG/files/save.dat"
 
+# Xóa nhiều đường dẫn trong một lần + kiểm chứng toàn bộ trước khi xóa
+printf 'multi-1' > "$ADATA_ANDROID_ROOT/data/$PKG/files/multi1.txt"
+printf 'multi-2' > "$ADATA_ANDROID_ROOT/data/$PKG/files/multi2.txt"
+printf 'XOA\n' | run rm "$PKG" files/multi1.txt files/multi2.txt > "$OUT" 2>&1
+check "rm nhiều đường dẫn xóa file 1" bash -c "test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/multi1.txt'"
+check "rm nhiều đường dẫn xóa file 2" bash -c "test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/multi2.txt'"
+check "rm nhiều đường dẫn sao lưu chung giữ cấu trúc" bash -c "find '$ADATA_DOWNLOAD_ROOT/Android/data/$PKG' -path '*deleted-*/files/multi1.txt' | grep -q . && find '$ADATA_DOWNLOAD_ROOT/Android/data/$PKG' -path '*deleted-*/files/multi2.txt' | grep -q ."
+printf 'keep-me' > "$ADATA_ANDROID_ROOT/data/$PKG/files/keep.txt"
+check_not "rm nhiều đường dẫn có mục không tồn tại thì thất bại" run rm "$PKG" files/keep.txt files/khong-co.txt --yes
+check "rm nhiều đường dẫn lỗi kiểm chứng thì chưa xóa mục nào" test -f "$ADATA_ANDROID_ROOT/data/$PKG/files/keep.txt"
+check_not "rm danh sách chồng thư mục cha/con bị chặn" run rm "$PKG" files files/keep.txt --yes
+check "rm chồng nhau không xóa file con" test -f "$ADATA_ANDROID_ROOT/data/$PKG/files/keep.txt"
+
+# Xóa nhiều APK: dry-run, chọn theo số, đệ quy, sao lưu giữ cấu trúc/trùng tên
+mkdir -p "$ADATA_ANDROID_ROOT/data/$PKG/files/apks/sub" "$ADATA_ANDROID_ROOT/data/$PKG/files/apks/sub2"
+printf 'apk-a' > "$ADATA_ANDROID_ROOT/data/$PKG/files/apks/a.apk"
+printf 'apk-B' > "$ADATA_ANDROID_ROOT/data/$PKG/files/apks/B.APK"
+printf 'apk-c' > "$ADATA_ANDROID_ROOT/data/$PKG/files/apks/sub/c.apk"
+printf 'apk-a2' > "$ADATA_ANDROID_ROOT/data/$PKG/files/apks/sub2/a.apk"
+printf 'not-apk' > "$ADATA_ANDROID_ROOT/data/$PKG/files/apks/note.txt"
+printf 'bundle' > "$ADATA_ANDROID_ROOT/data/$PKG/files/apks/bundle.apks"
+run rm-apk "$PKG" files/apks --dry-run > "$OUT" 2>&1
+check "rm-apk dry-run liệt kê APK cấp hiện tại" contains "$OUT" "files/apks/a.apk"
+check "rm-apk dry-run nhận đuôi .APK hoa" contains "$OUT" "files/apks/B.APK"
+check_not "rm-apk không đệ quy không liệt kê APK thư mục con" contains "$OUT" "files/apks/sub/c.apk"
+check_not "rm-apk không nhận gói .apks" contains "$OUT" "bundle.apks"
+check "rm-apk dry-run chưa xóa file" test -f "$ADATA_ANDROID_ROOT/data/$PKG/files/apks/a.apk"
+printf '1,2\nXOA\n' | run rm-apk "$PKG" files/apks > "$OUT" 2>&1
+check "rm-apk chọn số xóa B.APK" bash -c "test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/apks/B.APK'"
+check "rm-apk chọn số xóa a.apk" bash -c "test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/apks/a.apk'"
+check "rm-apk không đệ quy giữ APK thư mục con" test -f "$ADATA_ANDROID_ROOT/data/$PKG/files/apks/sub/c.apk"
+check "rm-apk giữ file không phải APK" test -f "$ADATA_ANDROID_ROOT/data/$PKG/files/apks/note.txt"
+check "rm-apk sao lưu trước khi xóa giữ cấu trúc" bash -c "find '$ADATA_DOWNLOAD_ROOT/Android/data/$PKG' -path '*deleted-*/files/apks/a.apk' | grep -q ."
+check_not "rm-apk --yes thiếu --all/--select bị chặn" run rm-apk "$PKG" files/apks --recursive --yes
+check "rm-apk --yes thiếu lựa chọn chưa xóa APK con" test -f "$ADATA_ANDROID_ROOT/data/$PKG/files/apks/sub/c.apk"
+run rm-apk "$PKG" files/apks --recursive --all --yes > "$OUT" 2>&1
+check "rm-apk đệ quy --all xóa APK trong sub" bash -c "test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/apks/sub/c.apk'"
+check "rm-apk đệ quy --all xóa APK trùng tên trong sub2" bash -c "test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/apks/sub2/a.apk'"
+check "rm-apk đệ quy vẫn giữ note.txt" test -f "$ADATA_ANDROID_ROOT/data/$PKG/files/apks/note.txt"
+check "rm-apk sao lưu APK trùng tên không đè nhau" bash -c "find '$ADATA_DOWNLOAD_ROOT/Android/data/$PKG' -path '*deleted-*/files/apks/sub/c.apk' | grep -q . && find '$ADATA_DOWNLOAD_ROOT/Android/data/$PKG' -path '*deleted-*/files/apks/sub2/a.apk' | grep -q ."
+check_not "rm-apk đệ quy từ Android/data bị chặn" run rm-apk . data --recursive --all --yes
+check_not "rm-apk đệ quy từ gốc Android bị chặn" run rm-apk . --recursive --all --yes
+mkdir -p "$ADATA_ANDROID_ROOT/data/$PKG/files/cap-apks"
+i=1; while [ "$i" -le 1001 ]; do : > "$ADATA_ANDROID_ROOT/data/$PKG/files/cap-apks/$i.apk"; i=$((i+1)); done
+check_not "rm-apk vượt 1000 APK bị chặn" run rm-apk "$PKG" files/cap-apks --all --yes
+check "rm-apk vượt giới hạn chưa xóa file nào" test -f "$ADATA_ANDROID_ROOT/data/$PKG/files/cap-apks/1.apk"
+rm -rf "$ADATA_ANDROID_ROOT/data/$PKG/files/cap-apks"  # tránh làm chậm các test backup/pull toàn bộ package phía sau
+
 # ---------- Menu smoke test ----------
 printf '15\n0\n' | run > "$OUT" 2>&1
 check "menu hiển thị mục 7 thư mục con Download" contains "$OUT" "Copy file/thư mục ra thư mục con của Download"
 check "menu mục 15 hướng dẫn" contains "$OUT" "Hướng dẫn nhanh"
 printf '1\nobb/%s\n2\n0\n' "$PKG" | run > "$OUT" 2>&1
 check "menu chọn thư mục obb + trạng thái" contains "$OUT" "Thư mục làm việc hiện tại: Android/obb/$PKG"
+mkdir -p "$ADATA_ANDROID_ROOT/data/$PKG/files/menu-apk"
+printf 'menu-a' > "$ADATA_ANDROID_ROOT/data/$PKG/files/menu-apk/a.apk"
+printf 'menu-b' > "$ADATA_ANDROID_ROOT/data/$PKG/files/menu-apk/b.apk"
+printf 'menu-1' > "$ADATA_ANDROID_ROOT/data/$PKG/files/menu-multi1.txt"
+printf 'menu-2' > "$ADATA_ANDROID_ROOT/data/$PKG/files/menu-multi2.txt"
+printf '1\n%s\n12\n3\nfiles/menu-apk\n\na\nXOA\n12\n2\nfiles/menu-multi1.txt\nfiles/menu-multi2.txt\n\nXOA\n0\n' "$PKG" | run > "$OUT" 2>&1
+check "menu 12->3 xóa nhiều APK cùng lúc" bash -c "test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/menu-apk/a.apk' && test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/menu-apk/b.apk'"
+check "menu 12->2 xóa nhiều đường dẫn cùng lúc" bash -c "test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/menu-multi1.txt' && test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/menu-multi2.txt'"
 printf '5\n..\nc\n..\nc\n0\n9\n0\n' | run > "$OUT" 2>&1
 check "menu duyệt lên thư mục cha và đặt gốc Android làm thư mục làm việc" contains "$HOME/.config/adata/config" "current_target="
 check "menu sao lưu ở gốc Android bị chặn rõ ràng" contains "$OUT" "Không sao lưu toàn bộ Android"
@@ -295,16 +352,16 @@ check "push vào gốc thư mục làm việc không cần thư mục đích" co
 FAKE_HOME="$TMP/fake-home"; mkdir -p "$FAKE_HOME"
 HOME="$FAKE_HOME" bash "$ROOT_DIR/install.sh" > "$OUT" 2>&1
 check "install.sh cài vào ~/.local/bin/adata" test -x "$FAKE_HOME/.local/bin/adata"
-check "install.sh đọc lại APP_VERSION" contains "$OUT" "Đã cài adata 1.5.0"
+check "install.sh đọc lại APP_VERSION" contains "$OUT" "Đã cài adata 1.6.0"
 check "install.sh nhắc hash -r" contains "$OUT" "hash -r"
 HOME="$FAKE_HOME" bash "$FAKE_HOME/.local/bin/adata" --version > "$OUT" 2>&1
-check "bản đã cài chạy --version" contains "$OUT" "adata 1.5.0"
+check "bản đã cài chạy --version" contains "$OUT" "adata 1.6.0"
 # install.sh qua curl pipe: không có adata.sh cạnh nó thì tải từ URL (mock bằng file://)
 FAKE_HOME2="$TMP/fake-home2"; mkdir -p "$FAKE_HOME2"
 HOME="$FAKE_HOME2" ADATA_INSTALL_URL="file://$ROOT_DIR/adata.sh" bash -s < "$ROOT_DIR/install.sh" > "$OUT" 2>&1
 check "install.sh qua pipe tải adata.sh từ URL rồi cài" test -x "$FAKE_HOME2/.local/bin/adata"
-check "install.sh qua pipe đúng phiên bản" contains "$OUT" "Đã cài adata 1.5.0"
-check "VERSION khớp APP_VERSION" contains "$ROOT_DIR/VERSION" "1.5.0"
+check "install.sh qua pipe đúng phiên bản" contains "$OUT" "Đã cài adata 1.6.0"
+check "VERSION khớp APP_VERSION" contains "$ROOT_DIR/VERSION" "1.6.0"
 
 # ---------- Backend ADB (mock) ----------
 export ADATA_BACKEND=adb
@@ -338,6 +395,12 @@ run push MyFolder custom.txt --from AdbUp --yes > "$OUT" 2>&1
 check "push thư mục tùy chỉnh qua ADB" contains "$ADATA_ANDROID_ROOT/MyFolder/custom.txt" "adb-custom"
 run backup "$PKG" --to AdbBackups --yes > "$OUT" 2>&1
 check "backup qua ADB vào thư mục con" bash -c "ls -d '$ADATA_DOWNLOAD_ROOT/AdbBackups'/backup-* >/dev/null 2>&1"
+mkdir -p "$ADATA_ANDROID_ROOT/data/$PKG/files/adb-apk"
+printf 'adb-apk-x' > "$ADATA_ANDROID_ROOT/data/$PKG/files/adb-apk/x.apk"
+printf 'adb-apk-y' > "$ADATA_ANDROID_ROOT/data/$PKG/files/adb-apk/y.apk"
+run rm-apk "$PKG" files/adb-apk --all --yes > "$OUT" 2>&1
+check "rm-apk nhiều file qua ADB" bash -c "test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/adb-apk/x.apk' && test ! -e '$ADATA_ANDROID_ROOT/data/$PKG/files/adb-apk/y.apk'"
+check "rm-apk qua ADB sao lưu trước khi xóa" bash -c "find '$ADATA_DOWNLOAD_ROOT/Android/data/$PKG' -path '*deleted-*/files/adb-apk/x.apk' | grep -q ."
 # mDNS discovery: xóa trạng thái kết nối + địa chỉ đã lưu, bật MOCK_MDNS
 rm -f "$MOCK_ADB_STATE/connected" "$HOME/.config/adata/adb_address"
 MOCK_MDNS=1 run adb-connect > "$OUT" 2>&1
@@ -354,23 +417,23 @@ check "thiếu adb gợi ý pkg install android-tools" contains "$OUT" "pkg inst
 
 # ---------- Cập nhật bản mới (mock GitHub bằng file://) ----------
 UPD_DIR="$TMP/update-mock"; mkdir -p "$UPD_DIR"
-printf '1.6.0\n' > "$UPD_DIR/VERSION"
-sed 's/^APP_VERSION="1.5.0"/APP_VERSION="1.6.0"/' "$ADATA" > "$UPD_DIR/adata.sh"
+printf '1.7.0\n' > "$UPD_DIR/VERSION"
+sed 's/^APP_VERSION="1.6.0"/APP_VERSION="1.7.0"/' "$ADATA" > "$UPD_DIR/adata.sh"
 cp "$ADATA" "$UPD_DIR/adata-installed"
 export ADATA_UPDATE_VERSION_URL="file://$UPD_DIR/VERSION"
 export ADATA_UPDATE_SCRIPT_URL="file://$UPD_DIR/adata.sh"
 export ADATA_SELF_PATH="$UPD_DIR/adata-installed"
 run update --check > "$OUT" 2>&1; UPD_RC=$?
 check "update --check báo có bản mới (mã thoát 10)" test "$UPD_RC" = "10"
-check "update --check hiện phiên bản mới" contains "$OUT" "Có bản mới: adata 1.6.0"
+check "update --check hiện phiên bản mới" contains "$OUT" "Có bản mới: adata 1.7.0"
 run update --yes > "$OUT" 2>&1
-check "update --yes cập nhật thành công" contains "$OUT" "Đã cập nhật adata 1.5.0 -> 1.6.0"
-check "file đã cập nhật đúng APP_VERSION mới" contains "$UPD_DIR/adata-installed" 'APP_VERSION="1.6.0"'
-check "bản cũ được sao lưu" test -f "$HOME/.cache/adata/adata-1.5.0.bak"
+check "update --yes cập nhật thành công" contains "$OUT" "Đã cập nhật adata 1.6.0 -> 1.7.0"
+check "file đã cập nhật đúng APP_VERSION mới" contains "$UPD_DIR/adata-installed" 'APP_VERSION="1.7.0"'
+check "bản cũ được sao lưu" test -f "$HOME/.cache/adata/adata-1.6.0.bak"
 printf '1.0.0\n' > "$UPD_DIR/VERSION"
 run update --yes > "$OUT" 2>&1
 check "không hạ cấp khi GitHub cũ hơn" contains "$OUT" "Không cập nhật, không hạ cấp"
-check "file giữ nguyên sau khi từ chối hạ cấp" contains "$UPD_DIR/adata-installed" 'APP_VERSION="1.6.0"'
+check "file giữ nguyên sau khi từ chối hạ cấp" contains "$UPD_DIR/adata-installed" 'APP_VERSION="1.7.0"'
 printf '1.4.0\n' > "$UPD_DIR/VERSION"
 run update --check > "$OUT" 2>&1; UPD_RC=$?
 check "update --check khi đã mới nhất (mã thoát 0)" test "$UPD_RC" = "0"

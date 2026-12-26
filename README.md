@@ -175,7 +175,8 @@ adata backup <thư-mục-Android> [--to <thư-mục-con-của-Download>] [--comp
 adata restore <thư-mục-Android> [--from <thư-mục-con-của-Download>] [--backup <tên-backup>]
 adata watch <thư-mục-Android> [thư-mục-con] [--to <thư-mục-con-của-Download>] [--interval <giây>] [--once]
 adata mv <thư-mục-Android> <cũ> <mới>
-adata rm <thư-mục-Android> <đường-dẫn>
+adata rm <thư-mục-Android> <đường-dẫn-1> [đường-dẫn-2 ...]
+adata rm-apk <thư-mục-Android> [thư-mục-con] [--recursive] [--select 1,3,5-7 | --all] [--dry-run]
 adata install
 adata --help
 adata --version
@@ -204,16 +205,43 @@ adata backup obb/com.example.app --to MyBackups/2026 --yes
 
 # Khôi phục bản backup mới nhất trong Download/MyBackups/2026/
 adata restore obb/com.example.app --from MyBackups/2026 --yes
+
+# Xóa nhiều đường dẫn trong một lần (xác nhận XOA một lần, sao lưu chung một thư mục)
+adata rm data/com.example.app files/a.apk files/b.apk
+
+# Chỉ liệt kê APK ở cấp thư mục files, chưa xóa
+adata rm-apk data/com.example.app files --dry-run
+
+# Xóa các APK số 1, 3 và 5-7 trong danh sách quét được
+adata rm-apk data/com.example.app files --select 1,3,5-7
+
+# Quét đệ quy và xóa tất cả APK trong Android/obb/com.example.app
+adata rm-apk obb/com.example.app --recursive --all --yes
 ```
 
-Cờ chung: `--yes` (đồng ý tạo thư mục đích/xác nhận khi chạy không tương tác), `--overwrite` / `--rename` / `--skip` (xử lý file đích đã tồn tại khi pull), `--flat` (copy trải phẳng thay vì giữ cấu trúc thư mục con), `--no-sha256` (chỉ đối chiếu dung lượng), `--no-backup` (không sao lưu trước ghi đè/xóa — nguy hiểm, có cảnh báo).
+### Xóa nhiều file APK cùng lúc
+
+Trong menu, vào **12 → 3**, nhập thư mục con chứa APK (Enter = thư mục làm việc), chọn quét chỉ cấp hiện tại hoặc đệ quy thư mục con, rồi chọn APK theo số/dải như `1,3,5-7`, nhập `a` để chọn tất cả, hoặc `0` để hủy. Menu **12 → 2** cũng nhận nhiều đường dẫn file/thư mục, mỗi dòng một đường dẫn và dòng trống để kết thúc.
+
+Giới hạn và cách bảo vệ dữ liệu:
+
+- Mặc định `rm-apk` chỉ quét cấp thư mục đã chọn; thêm `--recursive` mới quét thư mục con, tối đa 32 cấp.
+- Chỉ nhận file `.apk` (không phân biệt hoa/thường), không gồm gói `.apks`, `.xapk` hoặc `.apkm`.
+- Tối đa **1000 file APK** trong một lần quét/xóa; vượt giới hạn thì script dừng và yêu cầu thu hẹp thư mục, không xóa một phần.
+- Không quét đệ quy xóa APK từ `Android`, `Android/data`, `Android/obb` hoặc `Android/media`; hãy chọn thư mục cụ thể của app hoặc thư mục chứa APK.
+- `--dry-run` chỉ liệt kê. Khi dùng `--yes`, bắt buộc chỉ rõ `--all` hoặc `--select ...` để tránh vô tình xóa toàn bộ.
+- Toàn bộ danh sách được kiểm chứng trước: đường dẫn không tồn tại, trùng lặp hoặc chồng nhau (thư mục cha và mục con cùng lúc) sẽ dừng trước khi xóa bất kỳ mục nào.
+- Trước khi xóa, tất cả file đã chọn được sao lưu vào **một** thư mục `deleted-<ngày-giờ>` trong `Download`, giữ nguyên cấu trúc đường dẫn tương đối để file trùng tên không đè nhau và vẫn đối chiếu dung lượng/SHA-256 từng file. Nếu sao lưu lỗi, script dừng và chưa xóa mục nào. Chỉ khi bạn chủ động thêm `--no-backup` mới bỏ qua sao lưu.
+- Danh sách quét chỉ gồm những file backend hiện tại liệt kê được; nếu Android/ADB chặn một thư mục con, APK trong thư mục con đó sẽ không xuất hiện để chọn.
+
+Cờ chung: `--yes` (đồng ý tạo thư mục đích/xác nhận khi chạy không tương tác), `--overwrite` / `--rename` / `--skip` (xử lý file đích đã tồn tại khi pull), `--flat` (copy trải phẳng thay vì giữ cấu trúc thư mục con), `--no-sha256` (chỉ đối chiếu dung lượng), `--no-backup` (không sao lưu trước ghi đè/xóa — nguy hiểm, có cảnh báo). Riêng `rm-apk` có `--recursive`, `--select 1,3,5-7`, `--all` và `--dry-run`.
 
 ## An toàn dữ liệu
 
 - Validate mọi đường dẫn; chặn `..` thoát khỏi thư mục làm việc trong `Android` và thoát khỏi `Download`; không xóa/đổi tên `Android`, `Android/data`, `Android/obb` hoặc `Android/media`.
 - Copy ra qua file tạm `.part`, đối chiếu dung lượng và SHA-256 (khi khả thi) rồi mới đổi tên thành file thật. File đang được app ghi dở (dung lượng còn thay đổi) sẽ bị dừng và cảnh báo.
 - File đích đã tồn tại không bao giờ bị ghi đè im lặng: hỏi ghi đè / đổi tên tự động / bỏ qua.
-- Đẩy vào ghi đè thì sao lưu file cũ ra `Download/Android/<thư-mục-làm-việc>/pre-overwrite-<ngày-giờ>/` trước; xóa thì sao lưu ra `Download/Android/<thư-mục-làm-việc>/deleted-<ngày-giờ>/` và phải gõ `XOA` hoặc tên file để xác nhận.
+- Đẩy vào ghi đè thì sao lưu file cũ ra `Download/Android/<thư-mục-làm-việc>/pre-overwrite-<ngày-giờ>/` trước; xóa một hoặc nhiều mục thì sao lưu tất cả vào cùng một thư mục `Download/Android/<thư-mục-làm-việc>/deleted-<ngày-giờ>/`, giữ nguyên cấu trúc đường dẫn, rồi mới xóa sau khi gõ `XOA` (xóa một mục vẫn có thể gõ lại tên file/thư mục).
 - Khôi phục sao lưu trạng thái hiện tại thành `pre-restore-<ngày-giờ>/` trước, không xóa file thừa trong thư mục đích.
 - Hãy đóng app đích trước khi đẩy/khôi phục dữ liệu của nó, nếu không app có thể ghi đè ngược lại.
 
@@ -257,7 +285,7 @@ rm -rf ~/.config/adata ~/.local/share/adata ~/.cache/adata
 bash tests/run_tests.sh
 ```
 
-Bộ test tự tạo thư mục `Android` gồm `data`/`obb`/`media`/thư mục tùy chỉnh + `Download` giả lập và một `adb` stub (pair/connect/mdns/devices/get-state/shell/pull/push) trong thư mục tạm, kiểm tra cả backend trực tiếp lẫn ADB, thư mục con lồng sâu, tên tiếng Việt, file trùng, chặn `..`, chặn xóa/đổi tên/sao lưu/khôi phục thư mục hệ thống, watch, menu và `install.sh`. Đây là test giả lập trên máy tính, **chưa thay thế test trên điện thoại thật**.
+Bộ test tự tạo thư mục `Android` gồm `data`/`obb`/`media`/thư mục tùy chỉnh + `Download` giả lập và một `adb` stub (pair/connect/mdns/devices/get-state/shell/pull/push) trong thư mục tạm, kiểm tra cả backend trực tiếp lẫn ADB, thư mục con lồng sâu, tên tiếng Việt, file trùng, xóa nhiều đường dẫn, quét/chọn/xóa nhiều APK (dry-run, chọn số, đệ quy, giới hạn 1000, chặn quét đệ quy thư mục hệ thống, sao lưu giữ cấu trúc), chặn `..`, chặn xóa/đổi tên/sao lưu/khôi phục thư mục hệ thống, watch, menu và `install.sh`. Đây là test giả lập trên máy tính, **chưa thay thế test trên điện thoại thật**.
 
 Checklist test trên điện thoại thật, theo thứ tự:
 
@@ -268,3 +296,4 @@ Checklist test trên điện thoại thật, theo thứ tự:
 5. Copy thử một file nhỏ ra thư mục con, ví dụ `Download/Game/Save/`, đối chiếu dung lượng/SHA-256 trong thông báo.
 6. Đẩy thử một file nhỏ từ thư mục con đó vào thư mục app đã chọn, kiểm tra lại bằng mục 5.
 7. Sao lưu vào một thư mục con tùy chọn và xem `backup-info.txt`.
+8. Vào mục 12 → 3 với một thư mục chứa vài file `.apk` thử: kiểm tra danh sách/dung lượng, chọn một phần theo số, xác nhận `XOA`, rồi kiểm tra file đã xóa và bản sao lưu `deleted-*` trong `Download`.

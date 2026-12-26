@@ -2,7 +2,7 @@
 # adata - Làm việc với thư mục Android trong Termux, KHÔNG dùng Shizuku/rish/root/máy tính.
 # Backend: (1) truy cập trực tiếp nếu đọc thử thật được, (2) ADB không dây trên chính điện thoại,
 # (3) báo lỗi rõ ràng + hướng dẫn dùng app Files thủ công. Không giả lập quyền shell.
-APP_VERSION="1.5.0"
+APP_VERSION="1.6.0"
 APP_NAME="adata"
 
 # --- Đường dẫn / cấu hình (env override chỉ để test; mặc định đúng Android/Termux) ---
@@ -1289,10 +1289,13 @@ EOF
   [ "$PULL_FAIL" -eq 0 ]
 }
 
-# Phân tích cờ chung cho CLI: đặt OPT_TO, OPT_FROM, OPT_INTERVAL, OPT_ONCE, OPT_COMPRESS, OPT_BACKUP, OPT_NO_BACKUP, POS[]
+# Phân tích cờ chung cho CLI: đặt OPT_TO, OPT_FROM, OPT_INTERVAL, OPT_ONCE, OPT_COMPRESS,
+# OPT_BACKUP, OPT_NO_BACKUP, OPT_RECURSIVE, OPT_ALL, OPT_DRY_RUN, OPT_SELECT, POS[]
 OPT_TO=""; OPT_FROM=""; OPT_INTERVAL=""; OPT_ONCE=0; OPT_COMPRESS=0; OPT_BACKUP=""; OPT_NO_BACKUP=0
+OPT_RECURSIVE=0; OPT_ALL=0; OPT_DRY_RUN=0; OPT_SELECT=""
 parse_opts() {
   OPT_TO=""; OPT_FROM=""; OPT_INTERVAL=""; OPT_ONCE=0; OPT_COMPRESS=0; OPT_BACKUP=""; OPT_NO_BACKUP=0
+  OPT_RECURSIVE=0; OPT_ALL=0; OPT_DRY_RUN=0; OPT_SELECT=""
   POS=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -1313,6 +1316,11 @@ parse_opts() {
       --once) OPT_ONCE=1 ;;
       --compress) OPT_COMPRESS=1 ;;
       --no-backup) OPT_NO_BACKUP=1 ;;
+      --recursive) OPT_RECURSIVE=1 ;;
+      --all) OPT_ALL=1 ;;
+      --dry-run) OPT_DRY_RUN=1 ;;
+      --select) shift; [ "$#" -gt 0 ] || { err "Thiếu giá trị sau --select"; return 1; }; OPT_SELECT="$1" ;;
+      --select=*) OPT_SELECT="${1#--select=}" ;;
       --) shift; while [ "$#" -gt 0 ]; do POS+=("$1"); shift; done; break ;;
       -*) err "Cờ không nhận diện được: $1 (xem adata --help)"; return 1 ;;
       *) POS+=("$1") ;;
@@ -1912,62 +1920,291 @@ cmd_mv() {
   return 1
 }
 
-cmd_rm() {
-  parse_opts "$@" || return 1
-  local target_in="${POS[0]:-}" target="" rel_in="${POS[1]:-}" rel=""
-  [ "${#POS[@]}" -ge 2 ] && [ -n "$rel_in" ] || { err "Cách dùng: adata rm <thư-mục-Android> <đường-dẫn> [--yes] [--no-backup] [--to <thư-mục-con-của-Download>]"; return 1; }
-  target="$(parse_target_arg "$target_in")" || return 1
-  rel="$(normalize_rel "$rel_in")" || { err "Đường dẫn không hợp lệ: '$rel_in' (không dùng .. để thoát khỏi thư mục làm việc)."; return 1; }
-  if [ -z "$rel" ]; then
-    err "Không được xóa chính thư mục làm việc $(android_display "$target")."
-    return 1
+# --- Xóa một hoặc nhiều mục trong một lần ---
+# DELETE_RELS được prepare_delete_rels kiểm chứng toàn bộ trước khi xóa bất kỳ mục nào.
+DELETE_RELS=(); DELETE_TOTAL_BYTES=0; DELETE_FILE_COUNT=0; DELETE_DIR_COUNT=0
+
+is_apk_path() { # chỉ file .apk (không phân biệt hoa/thường), không gồm .apks/.xapk/.apkm
+  case "$1" in *.[aA][pP][kK]) return 0 ;; *) return 1 ;; esac
+}
+
+prepare_delete_rels() { # target đường-dẫn...
+  local target="$1"; shift
+  DELETE_RELS=(); DELETE_TOTAL_BYTES=0; DELETE_FILE_COUNT=0; DELETE_DIR_COUNT=0
+  local raw="" rel="" existing="" duplicate=0 sz=""
+  for raw in "$@"; do
+    rel="$(normalize_rel "$raw")" || { err "Đường dẫn không hợp lệ: '$raw' (không dùng .. để thoát khỏi thư mục làm việc)."; return 1; }
+    if [ -z "$rel" ]; then
+      err "Không được xóa chính thư mục làm việc $(android_display "$target")."
+      return 1
+    fi
+    if protected_android_path "$(join_rel "$target" "$rel")"; then
+      err "Không được xóa thư mục hệ thống Android, Android/data, Android/obb hoặc Android/media: $(android_display "$target" "$rel")"
+      return 1
+    fi
+    duplicate=0
+    for existing in "${DELETE_RELS[@]}"; do
+      if [ "$existing" = "$rel" ]; then duplicate=1; break; fi
+      case "$rel" in "$existing"/*)
+        err "Danh sách xóa bị chồng nhau: '$existing' đã chứa '$rel'. Chỉ giữ thư mục cha hoặc mục con, không giữ cả hai; chưa xóa mục nào."
+        return 1 ;;
+      esac
+      case "$existing" in "$rel"/*)
+        err "Danh sách xóa bị chồng nhau: '$rel' đã chứa '$existing'. Chỉ giữ thư mục cha hoặc mục con, không giữ cả hai; chưa xóa mục nào."
+        return 1 ;;
+      esac
+    done
+    if [ "$duplicate" = "1" ]; then
+      warn "Bỏ qua đường dẫn trùng trong danh sách xóa: $rel"
+      continue
+    fi
+    if ! remote_exists "$target" "$rel"; then
+      err "Không tồn tại: $(android_display "$target" "$rel"). Chưa xóa mục nào trong danh sách."
+      return 1
+    fi
+    DELETE_RELS+=("$rel")
+  done
+  [ "${#DELETE_RELS[@]}" -gt 0 ] || { err "Chưa chọn mục nào để xóa."; return 1; }
+
+  say "Sắp xóa ${#DELETE_RELS[@]} mục trong $(android_display "$target") (backend: $(backend_label)):"
+  local i=0
+  while [ "$i" -lt "${#DELETE_RELS[@]}" ]; do
+    rel="${DELETE_RELS[$i]}"
+    if remote_is_dir "$target" "$rel"; then
+      DELETE_DIR_COUNT=$((DELETE_DIR_COUNT+1))
+      printf '  %3d. [thư mục] %s/\n' "$((i+1))" "$rel"
+    else
+      DELETE_FILE_COUNT=$((DELETE_FILE_COUNT+1))
+      sz="$(remote_size "$target" "$rel")"
+      case "$sz" in ''|*[!0-9]*)
+        printf '  %3d. [file] %s (không rõ dung lượng)\n' "$((i+1))" "$rel" ;;
+      *)
+        DELETE_TOTAL_BYTES=$((DELETE_TOTAL_BYTES+sz))
+        printf '  %3d. [file] %s (%s, %s byte)\n' "$((i+1))" "$rel" "$(human_size "$sz")" "$sz" ;;
+      esac
+    fi
+    i=$((i+1))
+  done
+  if [ "$DELETE_DIR_COUNT" -gt 0 ]; then
+    say "Tổng dung lượng file đã biết: $(human_size "$DELETE_TOTAL_BYTES") ($DELETE_TOTAL_BYTES byte); chưa gồm nội dung bên trong $DELETE_DIR_COUNT thư mục."
+  else
+    say "Tổng dung lượng: $(human_size "$DELETE_TOTAL_BYTES") ($DELETE_TOTAL_BYTES byte)."
   fi
-  if protected_android_path "$(join_rel "$target" "$rel")"; then
-    err "Không được xóa thư mục hệ thống Android, Android/data, Android/obb hoặc Android/media."
-    return 1
-  fi
-  ensure_backend "$target" || return 1
-  remote_exists "$target" "$rel" || { err "Không tồn tại: $(android_display "$target" "$rel")"; return 1; }
-  say "Sắp xóa: $(android_display "$target" "$rel") (backend: $(backend_label))"
+  return 0
+}
+
+execute_delete_rels() { # target nhãn-log; dùng DELETE_RELS + OPT_NO_BACKUP/OPT_TO
+  local target="$1" label="${2:-rm}" rel="" ans=""
+  [ "${#DELETE_RELS[@]}" -gt 0 ] || { err "Chưa chọn mục nào để xóa."; return 1; }
   if [ "$ASSUME_YES" != "1" ]; then
-    local ans=""
-    printf 'Gõ XOA hoặc gõ lại tên "%s" để xác nhận xóa: ' "$(basename "$rel")"
+    if [ "${#DELETE_RELS[@]}" -eq 1 ]; then
+      printf 'Gõ XOA hoặc gõ lại tên "%s" để xác nhận xóa: ' "$(basename "${DELETE_RELS[0]}")"
+    else
+      printf 'Gõ XOA để xác nhận xóa %s mục trên: ' "${#DELETE_RELS[@]}"
+    fi
     IFS= read -r ans || ans=""
-    if [ "$ans" != "XOA" ] && [ "$ans" != "$(basename "$rel")" ]; then
-      err "Xác nhận không khớp, đã hủy xóa."
+    if [ "$ans" != "XOA" ] && ! { [ "${#DELETE_RELS[@]}" -eq 1 ] && [ "$ans" = "$(basename "${DELETE_RELS[0]}")" ]; }; then
+      err "Xác nhận không khớp, đã hủy xóa. Chưa xóa mục nào."
       return 1
     fi
   fi
+
+  local backup_display=""
   if [ "$OPT_NO_BACKUP" = "1" ]; then
-    warn "Xóa không sao lưu theo lựa chọn của bạn."
+    warn "Xóa ${#DELETE_RELS[@]} mục không sao lưu theo lựa chọn của bạn."
   else
     local to_input="$OPT_TO"
-    [ -z "$to_input" ] && to_input="$(custom_folder_for trash "$target")/deleted-$(now_stamp)"; to_input="${to_input#/}"
-    local saved_yes2="$ASSUME_YES"; ASSUME_YES=1
-    resolve_download_dir "$to_input" 1 || { ASSUME_YES="$saved_yes2"; return 1; }
-    ASSUME_YES="$saved_yes2"
-    say "Sao lưu trước khi xóa vào $(download_display "$DL_REL") ..."
-    local saved_conflict="$CONFLICT_MODE"; CONFLICT_MODE="rename"
-    if remote_is_dir "$target" "$rel"; then
-      pull_tree "$target" "$rel" "$DL_ABS" 0
-      local brc=$?
-      CONFLICT_MODE="$saved_conflict"
-      if [ "$brc" -ne 0 ]; then err "Sao lưu trước khi xóa có lỗi, dừng xóa để an toàn."; return 1; fi
-    else
-      pull_one_file "$target" "$rel" "$DL_ABS/$(basename "$rel")" "rename"
-      local brc2=$?
-      CONFLICT_MODE="$saved_conflict"
-      if [ "$brc2" -eq 1 ]; then err "Sao lưu trước khi xóa thất bại, dừng xóa để an toàn."; return 1; fi
+    if [ -z "$to_input" ]; then
+      to_input="$(custom_folder_for trash "$target")/deleted-$(now_stamp)"; to_input="${to_input#/}"
+      local suffix=1 base_input="$to_input"
+      while [ -e "$DOWNLOAD_ROOT/$to_input" ]; do
+        to_input="$base_input-$suffix"; suffix=$((suffix+1))
+      done
     fi
+    local saved_yes="$ASSUME_YES"; ASSUME_YES=1
+    resolve_download_dir "$to_input" 1 || { ASSUME_YES="$saved_yes"; return 1; }
+    ASSUME_YES="$saved_yes"
+    backup_display="$(download_display "$DL_REL")"
+    say "Sao lưu ${#DELETE_RELS[@]} mục trước khi xóa vào $backup_display ..."
+    say "Cấu trúc đường dẫn tương đối được giữ nguyên để file trùng tên ở thư mục khác nhau không đè nhau."
+    local saved_conflict="$CONFLICT_MODE"; CONFLICT_MODE="rename"
+    # Sao lưu hàng loạt vẫn đối chiếu dung lượng/SHA-256 từng file, nhưng không
+    # chờ ổn định dung lượng riêng cho từng file (mặc định 1 giây/file sẽ rất chậm
+    # khi xóa nhiều APK); file đang thay đổi vẫn bị phát hiện qua đối chiếu.
+    local saved_stable_wait="$STABLE_WAIT"; STABLE_WAIT=0
+    for rel in "${DELETE_RELS[@]}"; do
+      if remote_is_dir "$target" "$rel"; then
+        pull_tree "$target" "$rel" "$DL_ABS" 0
+        local brc=$?
+        if [ "$brc" -ne 0 ]; then
+          CONFLICT_MODE="$saved_conflict"; STABLE_WAIT="$saved_stable_wait"
+          err "Sao lưu trước khi xóa có lỗi ở '$rel', dừng lại và chưa xóa mục nào. Bản sao lưu dở dang (nếu có) ở $backup_display"
+          log_op "$label" "$(android_display "$target")" "${#DELETE_RELS[@]} mục; lỗi sao lưu $rel" "fail"
+          return 1
+        fi
+      else
+        pull_one_file "$target" "$rel" "$DL_ABS/$rel" "rename"
+        local brc2=$?
+        if [ "$brc2" -ne 0 ]; then
+          CONFLICT_MODE="$saved_conflict"; STABLE_WAIT="$saved_stable_wait"
+          err "Sao lưu trước khi xóa thất bại ở '$rel', dừng lại và chưa xóa mục nào. Bản sao lưu dở dang (nếu có) ở $backup_display"
+          log_op "$label" "$(android_display "$target")" "${#DELETE_RELS[@]} mục; lỗi sao lưu $rel" "fail"
+          return 1
+        fi
+      fi
+    done
+    CONFLICT_MODE="$saved_conflict"; STABLE_WAIT="$saved_stable_wait"
+    say "Sao lưu trước khi xóa đã xong: $backup_display"
   fi
-  if remote_rm "$target" "$rel" && ! remote_exists "$target" "$rel"; then
-    say "Đã xóa: $(android_display "$target" "$rel")"
-    log_op "rm" "$(android_display "$target")" "$rel" "ok"
+
+  local ok=0 fail=0
+  for rel in "${DELETE_RELS[@]}"; do
+    if remote_rm "$target" "$rel" && ! remote_exists "$target" "$rel"; then
+      say "Đã xóa: $(android_display "$target" "$rel")"
+      log_op "$label" "$(android_display "$target")" "$rel" "ok"
+      ok=$((ok+1))
+    else
+      err "Xóa thất bại: $(android_display "$target" "$rel")"
+      log_op "$label" "$(android_display "$target")" "$rel" "fail"
+      fail=$((fail+1))
+    fi
+  done
+  if [ -n "$backup_display" ]; then
+    say "Kết quả xóa: thành công $ok/${#DELETE_RELS[@]} mục, lỗi $fail. Bản sao lưu trước khi xóa: $backup_display"
+  else
+    say "Kết quả xóa: thành công $ok/${#DELETE_RELS[@]} mục, lỗi $fail (không sao lưu)."
+  fi
+  log_op "$label" "$(android_display "$target")" "batch $ok/${#DELETE_RELS[@]} ok, $fail fail" "$([ "$fail" -eq 0 ] && printf ok || printf fail)"
+  [ "$fail" -eq 0 ]
+}
+
+cmd_rm() {
+  parse_opts "$@" || return 1
+  local target_in="${POS[0]:-}" target=""
+  [ "${#POS[@]}" -ge 2 ] && [ -n "${POS[1]:-}" ] || { err "Cách dùng: adata rm <thư-mục-Android> <đường-dẫn-1> [đường-dẫn-2 ...] [--yes] [--no-backup] [--to <thư-mục-con-của-Download>]"; return 1; }
+  target="$(parse_target_arg "$target_in")" || return 1
+  ensure_backend "$target" || return 1
+  prepare_delete_rels "$target" "${POS[@]:1}" || return 1
+  execute_delete_rels "$target" "rm"
+}
+
+cmd_rm_apk() {
+  parse_opts "$@" || return 1
+  local target_in="${POS[0]:-}" target="" subdir_in="${POS[1]:-}" subdir=""
+  [ "${#POS[@]}" -ge 1 ] && [ "${#POS[@]}" -le 2 ] || { err "Cách dùng: adata rm-apk <thư-mục-Android> [thư-mục-con] [--recursive] [--select 1,3,5-7 | --all] [--dry-run] [--yes] [--no-backup] [--to <thư-mục-con-của-Download>]"; return 1; }
+  if [ "$OPT_ALL" = "1" ] && [ -n "$OPT_SELECT" ]; then
+    err "Chỉ chọn một trong hai: --all hoặc --select <danh-sách-số>."
+    return 1
+  fi
+  target="$(parse_target_arg "$target_in")" || return 1
+  subdir="$(normalize_rel "$subdir_in")" || { err "Thư mục con quét APK không hợp lệ: '$subdir_in' (không dùng ..)."; return 1; }
+  if [ "$OPT_RECURSIVE" = "1" ] && protected_android_path "$(join_rel "$target" "$subdir")"; then
+    err "Không quét đệ quy xóa APK từ thư mục hệ thống $(android_display "$target" "$subdir") vì phạm vi quá rộng. Hãy chọn thư mục cụ thể như data/<package>, obb/<package>, media/<package> hoặc một thư mục con chứa APK."
+    return 1
+  fi
+  ensure_backend "$target" || return 1
+  if ! remote_exists "$target" "$subdir"; then
+    err "Không tồn tại thư mục quét APK: $(android_display "$target" "$subdir")"
+    return 1
+  fi
+  if ! remote_is_dir "$target" "$subdir"; then
+    err "Đường dẫn quét APK không phải thư mục: $(android_display "$target" "$subdir"). Hãy truyền thư mục chứa các file .apk."
+    return 1
+  fi
+
+  local maxdepth=1 scope_label="chỉ cấp thư mục này"
+  if [ "$OPT_RECURSIVE" = "1" ]; then maxdepth=32; scope_label="đệ quy thư mục con (tối đa 32 cấp)"; fi
+  say "Quét file .apk trong $(android_display "$target" "$subdir") ($scope_label, backend: $(backend_label)) ..."
+  local listing="" type="" r=""
+  local -a apk_rels=() sorted_rels=() apk_sizes=()
+  listing="$(remote_find_all "$target" "$subdir" "$maxdepth")"
+  while IFS="$(printf '\t')" read -r type r; do
+    [ "$type" = "f" ] || continue
+    [ -n "$r" ] || continue
+    is_apk_path "$r" && apk_rels+=("$r")
+  done <<EOF
+$listing
+EOF
+  if [ "${#apk_rels[@]}" -eq 0 ]; then
+    say "Không tìm thấy file .apk nào trong phạm vi đã chọn. Chưa xóa file nào."
+    if [ "$OPT_RECURSIVE" != "1" ]; then say "Gợi ý: thêm --recursive nếu APK nằm trong thư mục con."; fi
     return 0
   fi
-  err "Xóa thất bại: $(android_display "$target" "$rel")"
-  log_op "rm" "$(android_display "$target")" "$rel" "fail"
-  return 1
+  if [ "${#apk_rels[@]}" -gt 1000 ]; then
+    err "Tìm thấy ${#apk_rels[@]} file .apk, vượt giới hạn an toàn 1000 file cho một lần quét/xóa. Hãy thu hẹp thư mục con hoặc bỏ --recursive; chưa xóa file nào."
+    return 1
+  fi
+  while IFS= read -r r; do [ -n "$r" ] && sorted_rels+=("$r"); done <<EOF
+$(printf '%s\n' "${apk_rels[@]}" | LC_ALL=C sort)
+EOF
+  apk_rels=("${sorted_rels[@]}")
+
+  local total_bytes=0 unknown_sizes=0 i=0 sz=""
+  say "Tìm thấy ${#apk_rels[@]} file .apk:"
+  while [ "$i" -lt "${#apk_rels[@]}" ]; do
+    sz="$(remote_size "$target" "${apk_rels[$i]}")"
+    case "$sz" in ''|*[!0-9]*) sz=""; unknown_sizes=$((unknown_sizes+1)) ;; *) total_bytes=$((total_bytes+sz)) ;; esac
+    apk_sizes+=("$sz")
+    if [ -n "$sz" ]; then
+      printf '  %3d. %s (%s, %s byte)\n' "$((i+1))" "${apk_rels[$i]}" "$(human_size "$sz")" "$sz"
+    else
+      printf '  %3d. %s (không rõ dung lượng)\n' "$((i+1))" "${apk_rels[$i]}"
+    fi
+    i=$((i+1))
+  done
+  say "Tổng dung lượng đã biết của ${#apk_rels[@]} file .apk: $(human_size "$total_bytes") ($total_bytes byte)."
+  [ "$unknown_sizes" -gt 0 ] && warn "$unknown_sizes file không đọc được dung lượng; tổng trên chưa gồm các file đó."
+
+  if [ "$OPT_DRY_RUN" = "1" ] && [ "$OPT_ALL" != "1" ] && [ -z "$OPT_SELECT" ]; then
+    say "Chế độ --dry-run: chỉ liệt kê, chưa xóa file nào."
+    return 0
+  fi
+
+  local -a chosen_idx=() selected_rels=()
+  local spec="" selected_text="" idx="" already=0 existing_idx=""
+  if [ "$OPT_ALL" = "1" ]; then
+    i=1
+    while [ "$i" -le "${#apk_rels[@]}" ]; do chosen_idx+=("$i"); i=$((i+1)); done
+  else
+    spec="$OPT_SELECT"
+    if [ -z "$spec" ]; then
+      if [ "$ASSUME_YES" = "1" ]; then
+        err "Khi dùng --yes phải chỉ rõ --all hoặc --select 1,3,5-7 để tránh xóa toàn bộ ngoài ý muốn. Chưa xóa file nào."
+        return 1
+      fi
+      prompt_line "Chọn APK cần xóa (ví dụ 1,3,5-7; a = tất cả; 0 = hủy)" spec "0"
+      case "$spec" in
+        ''|0) say "Đã hủy xóa APK. Chưa xóa file nào."; return 0 ;;
+        a|A|all|ALL)
+          i=1
+          while [ "$i" -le "${#apk_rels[@]}" ]; do chosen_idx+=("$i"); i=$((i+1)); done
+          spec="" ;;
+      esac
+    fi
+    if [ -n "$spec" ]; then
+      spec="$(printf '%s' "$spec" | tr -d '[:space:]')"
+      selected_text="$(parse_selection "$spec" "${#apk_rels[@]}")" || { err "Danh sách chọn không hợp lệ: '$spec'. Dùng dạng 1,3,5-7 trong phạm vi 1-${#apk_rels[@]}; chưa xóa file nào."; return 1; }
+      while IFS= read -r idx; do
+        [ -n "$idx" ] || continue
+        already=0
+        for existing_idx in "${chosen_idx[@]}"; do [ "$existing_idx" = "$idx" ] && already=1; done
+        [ "$already" = "1" ] || chosen_idx+=("$idx")
+      done <<EOF
+$selected_text
+EOF
+    fi
+  fi
+  [ "${#chosen_idx[@]}" -gt 0 ] || { err "Chưa chọn file .apk nào hợp lệ; chưa xóa file nào."; return 1; }
+  for idx in "${chosen_idx[@]}"; do selected_rels+=("${apk_rels[$((idx-1))]}"); done
+
+  if [ "$OPT_DRY_RUN" = "1" ]; then
+    say "Chế độ --dry-run: sẽ chọn ${#selected_rels[@]} file .apk sau đây, nhưng chưa xóa file nào:"
+    for r in "${selected_rels[@]}"; do say "  - $r"; done
+    return 0
+  fi
+
+  prepare_delete_rels "$target" "${selected_rels[@]}" || return 1
+  execute_delete_rels "$target" "rm-apk"
 }
 
 # --- Trạng thái / chẩn đoán ---
@@ -2247,7 +2484,11 @@ Cách dùng:
   adata restore <thư-mục-Android> [--from <thư-mục-con-của-Download>] [--backup <tên-backup>]
   adata watch <thư-mục-Android> [thư-mục-con] [--to <thư-mục-con-của-Download>] [--interval <giây>] [--once]
   adata mv <thư-mục-Android> <cũ> <mới>
-  adata rm <thư-mục-Android> <đường-dẫn> [--to <thư-mục-con-sao-lưu-trước-khi-xóa>]
+  adata rm <thư-mục-Android> <đường-dẫn-1> [đường-dẫn-2 ...]
+                             Xóa một hoặc nhiều file/thư mục trong một lần
+  adata rm-apk <thư-mục-Android> [thư-mục-con] [--recursive]
+               [--select 1,3,5-7 | --all] [--dry-run]
+                             Quét và xóa nhiều file .apk cùng lúc
   adata update [--check] [--yes] [--force]
                              Kiểm tra/cập nhật bản mới từ GitHub (không hạ cấp)
   adata config [show]        Xem thiết lập thư mục tùy chỉnh
@@ -2262,6 +2503,18 @@ Ví dụ:
   adata pull media/com.example.app anh.jpg --to Anh/2026
   adata push data/com.example.app save.dat files --from Game/Save
   adata backup obb/com.example.app --to MyBackups/2026
+  adata rm data/com.example.app files/a.apk files/b.apk
+  adata rm-apk data/com.example.app files --dry-run
+  adata rm-apk data/com.example.app files --select 1,3,5-7
+  adata rm-apk obb/com.example.app --recursive --all --yes
+
+Xóa nhiều APK:
+  Mặc định chỉ quét cấp thư mục đã chọn; thêm --recursive để quét thư mục con.
+  Chỉ nhận file .apk (không gồm .apks/.xapk/.apkm), tối đa 1000 file một lần.
+  Không quét đệ quy từ Android, Android/data, Android/obb hoặc Android/media.
+  --dry-run chỉ liệt kê. Khi dùng --yes phải chỉ rõ --all hoặc --select.
+  Trước khi xóa, toàn bộ file đã chọn được sao lưu vào một thư mục deleted-*
+  trong Download và giữ nguyên cấu trúc đường dẫn, trừ khi dùng --no-backup.
 
 Thư mục con của Download:
   --to/--from nhận đường dẫn tương đối so với Download, nhiều cấp được:
@@ -2283,6 +2536,10 @@ Cờ chung:
   --flat           Copy trải phẳng, không giữ cấu trúc thư mục con (pull)
   --no-sha256      Chỉ đối chiếu dung lượng, bỏ qua SHA-256
   --no-backup      Không sao lưu trước ghi đè/xóa (nguy hiểm, có cảnh báo)
+  --recursive      Quét thư mục con khi dùng rm-apk
+  --select <số>    Chọn APK theo số/dải, ví dụ 1,3,5-7 (rm-apk)
+  --all            Chọn tất cả APK tìm thấy (rm-apk)
+  --dry-run        Chỉ liệt kê APK sẽ chọn, không xóa (rm-apk)
 
 Giới hạn thật: từ Android 11, Termux thường không đọc trực tiếp được
 Android/data/<package> hoặc Android/obb/<package> của app khác. adata dùng
@@ -2305,6 +2562,8 @@ print_guide() {
    nhập package trần như com.example.app sẽ hiểu là data/com.example.app.
 6. Kiểm tra ở mục 2, rồi liệt kê/copy ở mục 5-8. Khi duyệt ở mục 5,
    nhập c để đặt thư mục đang xem làm thư mục làm việc.
+7. Xóa nhiều file APK cùng lúc ở mục 12 -> 3: chọn thư mục con, chọn quét
+   đệ quy hay chỉ cấp hiện tại, rồi chọn số/dải hoặc a để chọn tất cả.
 Mọi thao tác phía Download đều chọn được thư mục con nhiều cấp, ví dụ
 Download/Game/Save/2026, không chỉ gốc Download.
 
@@ -2662,7 +2921,8 @@ menu_watch() {
 menu_modify() {
   require_current_target || return 1
   say "1. Đổi tên / di chuyển"
-  say "2. Xóa (có sao lưu trước, xác nhận gõ XOA)"
+  say "2. Xóa một hoặc nhiều file/thư mục (nhập từng đường dẫn, có sao lưu trước)"
+  say "3. Xóa nhiều file APK cùng lúc (quét, chọn theo số/dải/tất cả, có sao lưu trước)"
   say "0. Quay lại"
   local choice=""
   prompt_line "Chọn" choice "0"
@@ -2673,9 +2933,27 @@ menu_modify() {
       prompt_line "Đường dẫn mới trong $(android_display "$CURRENT_TARGET")" dst ""
       ASSUME_YES=0 cmd_mv "$(target_arg)" "$src" "$dst" ;;
     2)
-      local rel=""
-      prompt_line "Đường dẫn cần xóa trong $(android_display "$CURRENT_TARGET")" rel ""
-      ASSUME_YES=0 cmd_rm "$(target_arg)" "$rel" ;;
+      local rel="" next_no=1
+      local -a delete_paths=()
+      say "Nhập từng đường dẫn cần xóa trong $(android_display "$CURRENT_TARGET"), mỗi dòng một đường dẫn."
+      say "Nhập dòng trống để kết thúc và xem danh sách xác nhận."
+      while true; do
+        next_no=$((${#delete_paths[@]}+1))
+        prompt_line "Đường dẫn $next_no (Enter để kết thúc)" rel ""
+        [ -z "$rel" ] && break
+        delete_paths+=("$rel")
+      done
+      if [ "${#delete_paths[@]}" -eq 0 ]; then say "Đã hủy xóa."; return 0; fi
+      ASSUME_YES=0 cmd_rm "$(target_arg)" -- "${delete_paths[@]}" ;;
+    3)
+      local subdir="" recursive=""
+      prompt_line "Thư mục con chứa APK trong $(android_display "$CURRENT_TARGET") (Enter = thư mục làm việc)" subdir ""
+      prompt_line "Phạm vi quét (Enter = chỉ cấp thư mục này, r = đệ quy thư mục con)" recursive ""
+      if [ "$recursive" = "r" ] || [ "$recursive" = "R" ]; then
+        ASSUME_YES=0 cmd_rm_apk "$(target_arg)" --recursive -- "$subdir"
+      else
+        ASSUME_YES=0 cmd_rm_apk "$(target_arg)" -- "$subdir"
+      fi ;;
     *) return 0 ;;
   esac
 }
@@ -2887,6 +3165,7 @@ main() {
     watch) shift; cmd_watch "$@" ;;
     mv|rename) shift; cmd_mv "$@" ;;
     rm|delete) shift; cmd_rm "$@" ;;
+    rm-apk|rm-apks|delete-apk) shift; cmd_rm_apk "$@" ;;
     install) cmd_install_self ;;
     update|check-update) shift; cmd_update "$@" ;;
     config) shift; cmd_config "$@" ;;
