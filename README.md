@@ -136,6 +136,20 @@ Bộ chọn thư mục con dùng chung cho phép: liệt kê theo số (phân tr
 
 Đường dẫn tương đối chứa `..` thoát khỏi `Download` bị từ chối. Thư mục con là symlink trỏ ra ngoài `Download` sẽ có cảnh báo và cần xác nhận. Tên thư mục/file có khoảng trắng và tiếng Việt có dấu được hỗ trợ.
 
+## File/thư mục ẩn
+
+Từ bản **1.8.0**, file/thư mục ẩn (tên bắt đầu bằng dấu chấm, ví dụ `.nomedia`, `.thumucan`) được **hiển thị và copy được** như mục thường:
+
+- Menu duyệt (**mục 5**), menu copy ra (**mục 7**), menu đẩy vào (**mục 8** — cả khi chỉ quét cấp hiện tại), bộ chọn thư mục con của `Download`, `adata list` và `adata find` đều hiện mục ẩn kèm nhãn `[file ẩn]` / `[thư mục ẩn]`, chọn theo số/dải/`a` (tất cả) như thường. Chỉ hai mục `.` và `..` là không hiện.
+- Copy cả thư mục, sao lưu, khôi phục và theo dõi file mới cũng gồm mục ẩn bên trong.
+- CLI nhập thẳng đường dẫn ẩn được:
+
+```bash
+adata pull data/com.example.app files/.thumucan --to SaoLuuAn
+adata pull data/com.example.app files/.nomedia --to SaoLuuAn
+adata push data/com.example.app .thumucan files --from Game/Save
+```
+
 ## Menu
 
 ```text

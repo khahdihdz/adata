@@ -117,7 +117,7 @@ run() { bash "$ADATA" "$@"; }
 OUT="$TMP/out.txt"
 
 # ---------- Cơ bản ----------
-run --version > "$OUT" 2>&1; check "--version in 1.7.0" contains "$OUT" "adata 1.7.0"
+run --version > "$OUT" 2>&1; check "--version in 1.8.0" contains "$OUT" "adata 1.8.0"
 run --help > "$OUT" 2>&1; check "--help có pull --to thư mục con" contains "$OUT" "--to Game/Save/2026"
 check "--help có rm-apk xóa nhiều APK" contains "$OUT" "adata rm-apk"
 check "--help có scan-apk quét toàn bộ" contains "$OUT" "adata scan-apk"
@@ -412,20 +412,66 @@ printf 'root-push' > "$ADATA_DOWNLOAD_ROOT/root.txt"
 run push "$PKG" root.txt --yes > "$OUT" 2>&1
 check "push vào gốc thư mục làm việc không cần thư mục đích" contains "$ADATA_ANDROID_ROOT/data/$PKG/root.txt" "root-push"
 
+# ---------- File/thư mục ẩn: hiển thị + copy được ----------
+mkdir -p "$ADATA_ANDROID_ROOT/HiddenTest/.thumucan" "$ADATA_DOWNLOAD_ROOT/.dichan" \
+         "$ADATA_DOWNLOAD_ROOT/HiddenSrc/.nguon" "$ADATA_DOWNLOAD_ROOT/.dichan-menu"
+printf 'hidden-file' > "$ADATA_ANDROID_ROOT/HiddenTest/.nomedia"
+printf 'trong-an'    > "$ADATA_ANDROID_ROOT/HiddenTest/.thumucan/trong.txt"
+printf 'thuong'      > "$ADATA_ANDROID_ROOT/HiddenTest/thuong.txt"
+printf 'push-an'     > "$ADATA_DOWNLOAD_ROOT/HiddenSrc/.nguon/.filean"
+printf 'file-le-an'  > "$ADATA_DOWNLOAD_ROOT/HiddenSrc/.filele"
+run list HiddenTest > "$OUT" 2>&1
+check "list hiện file ẩn kèm nhãn" contains "$OUT" "[file ẩn] .nomedia"
+check "list hiện thư mục ẩn kèm nhãn" contains "$OUT" "[thư mục ẩn] .thumucan"
+check_not "list không hiện mục . và .." grep -Eq '^\s+[0-9]+\. \[[^]]+\] \.\.?$' "$OUT"
+run find HiddenTest "nomedia" > "$OUT" 2>&1
+check "find thấy file ẩn kèm nhãn" contains "$OUT" "[file ẩn] .nomedia"
+run pull HiddenTest .thumucan --to .dichan --yes --overwrite > "$OUT" 2>&1
+check "pull thư mục ẩn vào thư mục đích ẩn" contains "$ADATA_DOWNLOAD_ROOT/.dichan/.thumucan/trong.txt" "trong-an"
+run pull HiddenTest .nomedia --to .dichan --yes > "$OUT" 2>&1
+check "pull file ẩn giữ nguyên tên" contains "$ADATA_DOWNLOAD_ROOT/.dichan/.nomedia" "hidden-file"
+run pull HiddenTest .nomedia --to .dichan --yes --rename > "$OUT" 2>&1
+check "pull --rename file ẩn không cắt mất tên" bash -c "ls -a '$ADATA_DOWNLOAD_ROOT/.dichan' | grep -Eq '^\.nomedia-[0-9]'"
+run push HiddenTest .nguon sub --from HiddenSrc --yes > "$OUT" 2>&1
+check "push thư mục ẩn từ Download" contains "$ADATA_ANDROID_ROOT/HiddenTest/sub/.nguon/.filean" "push-an"
+run push HiddenTest .filele --from HiddenSrc --yes > "$OUT" 2>&1
+check "push file ẩn từ Download" contains "$ADATA_ANDROID_ROOT/HiddenTest/.filele" "file-le-an"
+# Menu duyệt (5) hiện mục ẩn; menu copy ra (7) chọn a = tất cả gồm mục ẩn,
+# đích là thư mục ẩn .dichan-menu trong Download qua bộ chọn thư mục con.
+run config set pull '.dichan-menu' > "$OUT" 2>&1
+printf '1\nHiddenTest\n5\n0\n7\n\na\n0\n\n0\n' | run > "$OUT" 2>&1
+check "menu duyệt hiện thư mục ẩn" contains "$OUT" "[thư mục ẩn] .thumucan"
+check "menu copy tất cả gồm file ẩn" contains "$ADATA_DOWNLOAD_ROOT/.dichan-menu/.nomedia" "hidden-file"
+check "menu copy tất cả gồm thư mục ẩn" contains "$ADATA_DOWNLOAD_ROOT/.dichan-menu/.thumucan/trong.txt" "trong-an"
+run config reset pull > "$OUT" 2>&1
+# Menu đẩy vào (8) chỉ cấp hiện tại vẫn hiện mục ẩn trong Download để chọn.
+run config set push 'HiddenSrc' > "$OUT" 2>&1
+printf '1\nHiddenTest\n8\n0\nn\n0\n0\n' | run > "$OUT" 2>&1
+check "menu đẩy vào hiện file ẩn" contains "$OUT" "[file ẩn] .filele"
+check "menu đẩy vào hiện thư mục ẩn" contains "$OUT" "[thư mục ẩn] .nguon"
+run config reset push > "$OUT" 2>&1
+# Bộ chọn thư mục con của Download hiện thư mục ẩn (qua menu 8 rồi hủy).
+run config set push '.' > "$OUT" 2>&1
+printf '8\nq\n0\n' | run > "$OUT" 2>&1
+check "bộ chọn thư mục Download hiện thư mục ẩn" contains "$OUT" "[thư mục ẩn] .dichan"
+run config reset push > "$OUT" 2>&1
+# Trả thư mục làm việc về obb/<package> cho các test config phía sau.
+printf '1\nobb/%s\n0\n' "$PKG" | run > "$OUT" 2>&1
+
 # ---------- install.sh ----------
 FAKE_HOME="$TMP/fake-home"; mkdir -p "$FAKE_HOME"
 HOME="$FAKE_HOME" bash "$ROOT_DIR/install.sh" > "$OUT" 2>&1
 check "install.sh cài vào ~/.local/bin/adata" test -x "$FAKE_HOME/.local/bin/adata"
-check "install.sh đọc lại APP_VERSION" contains "$OUT" "Đã cài adata 1.7.0"
+check "install.sh đọc lại APP_VERSION" contains "$OUT" "Đã cài adata 1.8.0"
 check "install.sh nhắc hash -r" contains "$OUT" "hash -r"
 HOME="$FAKE_HOME" bash "$FAKE_HOME/.local/bin/adata" --version > "$OUT" 2>&1
-check "bản đã cài chạy --version" contains "$OUT" "adata 1.7.0"
+check "bản đã cài chạy --version" contains "$OUT" "adata 1.8.0"
 # install.sh qua curl pipe: không có adata.sh cạnh nó thì tải từ URL (mock bằng file://)
 FAKE_HOME2="$TMP/fake-home2"; mkdir -p "$FAKE_HOME2"
 HOME="$FAKE_HOME2" ADATA_INSTALL_URL="file://$ROOT_DIR/adata.sh" bash -s < "$ROOT_DIR/install.sh" > "$OUT" 2>&1
 check "install.sh qua pipe tải adata.sh từ URL rồi cài" test -x "$FAKE_HOME2/.local/bin/adata"
-check "install.sh qua pipe đúng phiên bản" contains "$OUT" "Đã cài adata 1.7.0"
-check "VERSION khớp APP_VERSION" contains "$ROOT_DIR/VERSION" "1.7.0"
+check "install.sh qua pipe đúng phiên bản" contains "$OUT" "Đã cài adata 1.8.0"
+check "VERSION khớp APP_VERSION" contains "$ROOT_DIR/VERSION" "1.8.0"
 
 # ---------- Backend ADB (mock) ----------
 export ADATA_BACKEND=adb
@@ -444,6 +490,11 @@ run adb-connect > "$OUT" 2>&1
 check "adb-connect khi đã kết nối" contains "$OUT" "đã kết nối sẵn"
 run list "$PKG" files > "$OUT" 2>&1
 check "list qua ADB" contains "$OUT" "save.dat"
+run list HiddenTest > "$OUT" 2>&1
+check "list qua ADB hiện file ẩn" contains "$OUT" "[file ẩn] .nomedia"
+check "list qua ADB hiện thư mục ẩn" contains "$OUT" "[thư mục ẩn] .thumucan"
+run pull HiddenTest .nomedia --to AdbHidden --yes --overwrite > "$OUT" 2>&1
+check "pull file ẩn qua ADB" contains "$ADATA_DOWNLOAD_ROOT/AdbHidden/.nomedia" "hidden-file"
 run pull "$PKG" files/save.dat --to Adb/Nested --yes --overwrite > "$OUT" 2>&1
 check "pull qua ADB vào thư mục con" test -f "$ADATA_DOWNLOAD_ROOT/Adb/Nested/save.dat"
 mkdir -p "$ADATA_DOWNLOAD_ROOT/AdbUp"
@@ -495,23 +546,23 @@ check "thiếu adb gợi ý pkg install android-tools" contains "$OUT" "pkg inst
 
 # ---------- Cập nhật bản mới (mock GitHub bằng file://) ----------
 UPD_DIR="$TMP/update-mock"; mkdir -p "$UPD_DIR"
-printf '1.8.0\n' > "$UPD_DIR/VERSION"
-sed 's/^APP_VERSION="1.7.0"/APP_VERSION="1.8.0"/' "$ADATA" > "$UPD_DIR/adata.sh"
+printf '1.9.0\n' > "$UPD_DIR/VERSION"
+sed 's/^APP_VERSION="1.8.0"/APP_VERSION="1.9.0"/' "$ADATA" > "$UPD_DIR/adata.sh"
 cp "$ADATA" "$UPD_DIR/adata-installed"
 export ADATA_UPDATE_VERSION_URL="file://$UPD_DIR/VERSION"
 export ADATA_UPDATE_SCRIPT_URL="file://$UPD_DIR/adata.sh"
 export ADATA_SELF_PATH="$UPD_DIR/adata-installed"
 run update --check > "$OUT" 2>&1; UPD_RC=$?
 check "update --check báo có bản mới (mã thoát 10)" test "$UPD_RC" = "10"
-check "update --check hiện phiên bản mới" contains "$OUT" "Có bản mới: adata 1.8.0"
+check "update --check hiện phiên bản mới" contains "$OUT" "Có bản mới: adata 1.9.0"
 run update --yes > "$OUT" 2>&1
-check "update --yes cập nhật thành công" contains "$OUT" "Đã cập nhật adata 1.7.0 -> 1.8.0"
-check "file đã cập nhật đúng APP_VERSION mới" contains "$UPD_DIR/adata-installed" 'APP_VERSION="1.8.0"'
-check "bản cũ được sao lưu" test -f "$HOME/.cache/adata/adata-1.7.0.bak"
+check "update --yes cập nhật thành công" contains "$OUT" "Đã cập nhật adata 1.8.0 -> 1.9.0"
+check "file đã cập nhật đúng APP_VERSION mới" contains "$UPD_DIR/adata-installed" 'APP_VERSION="1.9.0"'
+check "bản cũ được sao lưu" test -f "$HOME/.cache/adata/adata-1.8.0.bak"
 printf '1.0.0\n' > "$UPD_DIR/VERSION"
 run update --yes > "$OUT" 2>&1
 check "không hạ cấp khi GitHub cũ hơn" contains "$OUT" "Không cập nhật, không hạ cấp"
-check "file giữ nguyên sau khi từ chối hạ cấp" contains "$UPD_DIR/adata-installed" 'APP_VERSION="1.8.0"'
+check "file giữ nguyên sau khi từ chối hạ cấp" contains "$UPD_DIR/adata-installed" 'APP_VERSION="1.9.0"'
 printf '1.4.0\n' > "$UPD_DIR/VERSION"
 run update --check > "$OUT" 2>&1; UPD_RC=$?
 check "update --check khi đã mới nhất (mã thoát 0)" test "$UPD_RC" = "0"

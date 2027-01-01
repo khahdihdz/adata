@@ -2,7 +2,7 @@
 # adata - Làm việc với thư mục Android trong Termux, KHÔNG dùng Shizuku/rish/root/máy tính.
 # Backend: (1) truy cập trực tiếp nếu đọc thử thật được, (2) ADB không dây trên chính điện thoại,
 # (3) báo lỗi rõ ràng + hướng dẫn dùng app Files thủ công. Không giả lập quyền shell.
-APP_VERSION="1.7.0"
+APP_VERSION="1.8.0"
 APP_NAME="adata"
 
 # --- Đường dẫn / cấu hình (env override chỉ để test; mặc định đúng Android/Termux) ---
@@ -658,11 +658,15 @@ choose_download_subfolder() {
     local base="$DOWNLOAD_ROOT"
     [ -n "$cur" ] && base="$DOWNLOAD_ROOT/$cur"
     if [ -d "$base" ]; then
+      # Gồm cả thư mục ẩn (.tên) trong Download để chọn làm đích/nguồn copy.
       local entry=""
-      for entry in "$base"/*; do
-        [ -d "$entry" ] || continue
-        dirs+=("$(basename "$entry")")
-      done
+      while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        [ -d "$base/$entry" ] || continue
+        dirs+=("$entry")
+      done <<EOF
+$(local_list_names "$base")
+EOF
     fi
     total=${#dirs[@]}
     pages=$(( (total + 19) / 20 )); [ "$pages" -lt 1 ] && pages=1
@@ -677,7 +681,11 @@ choose_download_subfolder() {
       [ "$end" -gt "$total" ] && end=$total
       i=$start
       while [ "$i" -lt "$end" ]; do
-        printf '  %2d. %s/\n' "$((i+1))" "${dirs[$i]}"
+        if is_hidden_name "${dirs[$i]}"; then
+          printf '  %2d. [thư mục ẩn] %s/\n' "$((i+1))" "${dirs[$i]}"
+        else
+          printf '  %2d. %s/\n' "$((i+1))" "${dirs[$i]}"
+        fi
         i=$((i+1))
       done
       say "Trang $page/$pages (n: trang sau, p: trang trước)"
@@ -1062,15 +1070,32 @@ remote_is_dir() {
   fi
 }
 
-# Liệt kê tên mục con (mỗi dòng một tên). Tên chứa ký tự xuống dòng không hỗ trợ.
+# Tên ẩn kiểu Unix/Android: bắt đầu bằng dấu chấm (.nomedia, .thumucan, ...).
+is_hidden_name() { # tên một cấp
+  case "$1" in .?*) return 0 ;; *) return 1 ;; esac
+}
+
+# Đường dẫn tương đối có thành phần ẩn nào không (ví dụ files/.cache/a.txt).
+has_hidden_component() { # rel
+  case "/$1" in */.*) return 0 ;; *) return 1 ;; esac
+}
+
+# Liệt kê tên mục con (mỗi dòng một tên), GỒM file/thư mục ẩn (.tên) để
+# hiển thị và chọn copy được; chỉ loại "." và "..". Tên chứa ký tự xuống
+# dòng không hỗ trợ.
 remote_list_names() { # target rel
   local p=""
   p="$(remote_path "$1" "$2")"
   if [ "$BACKEND" = "adb" ]; then
-    "$ADB_BIN" shell "ls -1 $(shq "$p")" 2>/dev/null | tr -d '\r'
+    "$ADB_BIN" shell "ls -1a $(shq "$p")" 2>/dev/null | tr -d '\r' | grep -Fvx -e . -e ..
   else
-    ls -1 "$p" 2>/dev/null
+    ls -1a "$p" 2>/dev/null | grep -Fvx -e . -e ..
   fi
+}
+
+# Như remote_list_names nhưng cho thư mục local phía Download/Termux.
+local_list_names() { # thư-mục-local
+  ls -1a "$1" 2>/dev/null | grep -Fvx -e . -e ..
 }
 
 remote_size() { # target rel -> byte hoặc rỗng
@@ -1200,7 +1225,13 @@ pull_one_file() {
       rename)
         local base="" ext="" dir="" stem=""
         dir="$(dirname "$dest")"; base="$(basename "$dest")"
-        case "$base" in *.*) stem="${base%.*}"; ext=".${base##*.}" ;; *) stem="$base"; ext="" ;; esac
+        # File ẩn không đuôi (.nomedia) giữ nguyên tên làm stem, không cắt mất.
+        case "$base" in
+          .?*.*) stem="${base%.*}"; ext=".${base##*.}" ;;
+          .?*) stem="$base"; ext="" ;;
+          *.*) stem="${base%.*}"; ext=".${base##*.}" ;;
+          *) stem="$base"; ext="" ;;
+        esac
         final_dest="$dir/${stem}-$(now_stamp)${ext}"
         local n=1
         while [ -e "$final_dest" ]; do final_dest="$dir/${stem}-$(now_stamp)-$n${ext}"; n=$((n+1)); done
@@ -1851,7 +1882,11 @@ EOF
     if [ -n "$mt" ]; then
       datestr="$(date -d "@$mt" '+%Y-%m-%d %H:%M' 2>/dev/null || printf '%s' "$mt")"
     fi
-    printf '  %3d. [%s] %s' "$((i+1))" "${ENTRY_TYPES[$i]}" "$name"
+    if is_hidden_name "$name"; then
+      printf '  %3d. [%s ẩn] %s' "$((i+1))" "${ENTRY_TYPES[$i]}" "$name"
+    else
+      printf '  %3d. [%s] %s' "$((i+1))" "${ENTRY_TYPES[$i]}" "$name"
+    fi
     [ "${ENTRY_TYPES[$i]}" = "file" ] && printf ' (%s)' "$(human_size "${sz:-0}")"
     [ -n "$datestr" ] && printf ' - %s' "$datestr"
     printf '\n'
@@ -1874,7 +1909,11 @@ cmd_list() {
   if remote_is_dir "$target" "$rel"; then
     print_entries "$target" "$rel"
   else
-    say "  [file] $rel ($(human_size "$(remote_size "$target" "$rel")"))"
+    if has_hidden_component "$rel"; then
+      say "  [file ẩn] $rel ($(human_size "$(remote_size "$target" "$rel")"))"
+    else
+      say "  [file] $rel ($(human_size "$(remote_size "$target" "$rel")"))"
+    fi
   fi
   return 0
 }
@@ -1896,7 +1935,10 @@ cmd_find() {
     case "$lower_r" in *"$lower_kw"*)
       count=$((count+1))
       [ "$count" -gt 200 ] && { say "... (đã giới hạn 200 kết quả)"; break; }
-      if [ "$type" = "d" ]; then printf '  %3d. [thư mục] %s/\n' "$count" "$r"
+      if [ "$type" = "d" ]; then
+        if has_hidden_component "$r"; then printf '  %3d. [thư mục ẩn] %s/\n' "$count" "$r"
+        else printf '  %3d. [thư mục] %s/\n' "$count" "$r"; fi
+      elif has_hidden_component "$r"; then printf '  %3d. [file ẩn] %s (%s)\n' "$count" "$r" "$(human_size "$(remote_size "$target" "$r")")"
       else printf '  %3d. [file] %s (%s)\n' "$count" "$r" "$(human_size "$(remote_size "$target" "$r")")"; fi
       ;;
     esac
@@ -3054,6 +3096,17 @@ Thư mục con của Download:
   Mẫu thư mục tùy chỉnh hỗ trợ {android}, {target} và {package}.
   Đường dẫn tương đối chứa .. thoát khỏi Download sẽ bị từ chối.
 
+File/thư mục ẩn:
+  Mục bắt đầu bằng dấu chấm (.nomedia, .thumucan, ...) được hiển thị
+  kèm nhãn [file ẩn]/[thư mục ẩn] ở menu duyệt (mục 5), menu copy ra
+  (mục 7), menu đẩy vào (mục 8), bộ chọn thư mục con của Download,
+  adata list và adata find, và chọn copy/đẩy theo số như mục thường.
+  Copy cả thư mục, sao lưu, khôi phục và theo dõi cũng gồm mục ẩn bên
+  trong. CLI nhập thẳng đường dẫn ẩn được, ví dụ:
+    adata pull data/com.example.app files/.thumucan --to SaoLuuAn
+    adata pull data/com.example.app files/.nomedia --to SaoLuuAn
+    adata push data/com.example.app .thumucan files --from Game/Save
+
 An toàn:
   Không xóa/đổi tên Android, Android/data, Android/obb hoặc Android/media.
   Không sao lưu/khôi phục toàn bộ các thư mục hệ thống đó; hãy chọn thư mục
@@ -3098,7 +3151,8 @@ print_guide() {
    data/<package>, obb/<package>, media/<package> hoặc thư mục con khác;
    nhập package trần như com.example.app sẽ hiểu là data/com.example.app.
 6. Kiểm tra ở mục 2, rồi liệt kê/copy ở mục 5-8. Khi duyệt ở mục 5,
-   nhập c để đặt thư mục đang xem làm thư mục làm việc.
+   nhập c để đặt thư mục đang xem làm thư mục làm việc. File/thư mục
+   ẩn (.nomedia, .thumucan) hiện kèm nhãn [ẩn] và copy được như thường.
 7. Xóa nhiều file APK cùng lúc ở mục 12 -> 3: chọn thư mục con, chọn quét
    đệ quy hay chỉ cấp hiện tại, rồi chọn số/dải hoặc a để chọn tất cả.
 8. Quét toàn bộ nơi chứa APK ở mục 12 -> 4: xem danh sách gom theo thư mục,
@@ -3355,7 +3409,13 @@ menu_push() {
   local -a items=()
   local f=""
   if [ "$recursive" = "n" ] || [ "$recursive" = "N" ]; then
-    for f in "$src_abs"/*; do [ -e "$f" ] && items+=("$(basename "$f")"); done
+    # Gồm cả file/thư mục ẩn (.tên) trong Download để chọn đẩy vào được.
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      if [ -e "$src_abs/$f" ] || [ -L "$src_abs/$f" ]; then items+=("$f"); fi
+    done <<EOF
+$(local_list_names "$src_abs")
+EOF
   else
     while IFS= read -r f; do
       [ -n "$f" ] && items+=("${f#"$src_abs"/}")
@@ -3370,7 +3430,10 @@ EOF
   say "File/thư mục trong $(download_display "$src_rel"):"
   local i=0
   while [ "$i" -lt "${#items[@]}" ]; do
-    if [ -d "$src_abs/${items[$i]}" ]; then printf '  %3d. [thư mục] %s/\n' "$((i+1))" "${items[$i]}"
+    if [ -d "$src_abs/${items[$i]}" ]; then
+      if has_hidden_component "${items[$i]}"; then printf '  %3d. [thư mục ẩn] %s/\n' "$((i+1))" "${items[$i]}"
+      else printf '  %3d. [thư mục] %s/\n' "$((i+1))" "${items[$i]}"; fi
+    elif has_hidden_component "${items[$i]}"; then printf '  %3d. [file ẩn] %s (%s)\n' "$((i+1))" "${items[$i]}" "$(human_size "$(stat -c %s "$src_abs/${items[$i]}" 2>/dev/null || echo 0)")"
     else printf '  %3d. [file] %s (%s)\n' "$((i+1))" "${items[$i]}" "$(human_size "$(stat -c %s "$src_abs/${items[$i]}" 2>/dev/null || echo 0)")"; fi
     i=$((i+1))
   done
